@@ -22,6 +22,8 @@ function notice(message,type=''){window.dispatchEvent(new CustomEvent('tvc-nativ
 const mountErrors={
   IMU_NOT_READY:'当前 IMU 没有新鲜采样，请检查连接与采样状态',
   MOUNT_POSE_RANGE:'设备拒绝标定数据，请重新采集竖直与倾斜姿态',
+  MOUNT_FOUR_POSES_REQUIRED:'请先采集 +X、−X、+Y、−Y 四个方向',
+  MOUNT_DIRECTIONS_INCONSISTENT:'四个倾斜方向不一致，请按台架俯视图重新采集',
   MOUNT_RETURN_UPRIGHT:'请让箭体回到竖直并保持静止，再保存',
 };
 function describeReason(reason){if(reason==='FAULT_REQUIRES_RESTART')return `重新校准被当前故障拒绝；原始 fault：${S.tele?.fault||'未知，请查看原始故障码区域'}`;return ({ELEVATION_CENTER_AT_LIMIT:'俯仰中位必须留出双向行程，请远离端点或重新记录三点',ELEVATION_LIMIT:'俯仰命令超出设备当前限位，请检查固件版本',THROTTLE_NOT_READY:'自动油门尚未就绪',AUTO_THROTTLE_ACTIVE:'自动油门正在接管电机',THROTTLE_CONFIG:'自动油门参数无效',IMU_NOT_FOUND:'目标 IMU 未检测到，已保留原数据源',INVALID_IMU_SOURCE:'IMU 数据源编号无效',CONTROLLER_BUSY:'已有另一个控制页面连接，请先断开它',AUTH_REQUIRED:'无线认证失败',SESSION_MISMATCH:'连接会话已失效',STALE_COMMAND:'设备数据过期，请重新连接',MODE_LOCKED:'当前不在对应控制模式',NOT_READY:'设备尚未准备好',USE_SERVO_CALIBRATION:'方位零位请在方向标定中调整',SERVO_CALIBRATION_RANGE:'舵机标定参数超出范围',SERVO_CALIBRATION_SAVE:'设备保存舵机标定失败',SERVO_TRAVEL_MOVING:'请等待当前步进完成',SERVO_TRAVEL_ENDPOINTS:'请从零位分别移动到两个端点',SERVO_TRAVEL_ACTIVE:'请先结束行程标定',SERVO_TRAVEL_ZERO_LOCKED:'请用快速标定重新记录该轴零位',CALIBRATION_STORAGE:'设备无法保存或恢复 IMU 校准',STOP_OUTPUTS_FIRST:'请先停止全部输出',WORLD_NOT_READY:'世界坐标系尚未建立',CONFIG_MISMATCH:'电调配置已变化，请重试',OLD_EPOCH:'控制状态已变化，请重试'})[reason]||reason;}
@@ -358,7 +360,7 @@ export async function startThrustTorque(config,x,y){
 async function recalibrate(){resetAutoMotor();cancelActions();S.heartbeat=false;return operation('calibrate',t=>command('calibrate',{},3500,t));}
 let mountPose=null;
 let mountError='';
-const mountAvailable=()=>fresh()&&S.tele.control?.mount_method==='GUIDED_TILT'&&
+const mountAvailable=()=>fresh()&&S.tele.control?.mount_method==='GUIDED_TILT_4'&&
   S.tele.operating_mode==='ATTITUDE'&&!S.tele.calibrating&&!outputsActive();
 function activeMountPose(){
   return mountPose&&mountAvailable()&&mountPose.source===S.tele.control.source_id&&mountPose.epoch===S.epoch?mountPose:null;
@@ -373,6 +375,16 @@ function mountAngle(a,b){
   if(norms<.5)return null;
   const cosine=a.reduce((sum,v,i)=>sum+v*b[i],0)/norms;
   return Math.acos(Math.max(-1,Math.min(1,cosine)))*180/Math.PI;
+}
+// 把每个方向的重力投影换算为同一个机体 +X，方便逐步检查采样方向。
+function mountAxis(upright,leaned,direction){
+  const norm=Math.hypot(...upright);
+  const z=upright.map(v=>v/norm);
+  const projection=leaned.reduce((sum,v,i)=>sum+v*z[i],0);
+  const [x,y,h]=leaned.map((v,i)=>(direction%2?1:-1)*(v-projection*z[i]));
+  const axis=direction<2?[x,y,h]:[y*z[2]-h*z[1],h*z[0]-x*z[2],x*z[1]-y*z[0]];
+  const length=Math.hypot(...axis);
+  return axis.map(v=>v/length);
 }
 async function sampleMountPose(t,source,epoch){
   const rows=[],end=performance.now()+2200;
@@ -411,24 +423,29 @@ async function captureMount(step,direction){
     const {source_id:source}=S.tele.control,epoch=S.epoch;
     if(step==='upright'){
       mountPose=null;
-      mountPose={source,epoch,...await sampleMountPose(t,source,epoch)};
+      mountPose={source,epoch,...await sampleMountPose(t,source,epoch),leaned:[],axes:[]};
       return;
     }
     const pose=activeMountPose();
     if(!pose)throw Error('请先采集当前 IMU 的竖直姿态');
     if(step==='leaned'){
-      if(!Number.isInteger(direction)||direction<0||direction>3)throw Error('请选择倾斜方向');
+      if(direction!==pose.leaned.length||direction>=4)throw Error('请按当前提示采集倾斜方向');
       const {a}=await sampleMountPose(t,source,epoch);
       const angle=mountAngle(pose.a,a);
       if(angle===null||angle<8||angle>30)throw Error('倾斜角需为 8～30°，请调整后重试');
-      pose.leaned=a;
-      pose.direction=direction;
+      const axis=mountAxis(pose.a,a,direction);
+      if(pose.axes.some(previous=>mountAngle(previous,axis)>20))
+        throw Error('这次倾斜与已采集方向不一致，请按图示方向重试');
+      pose.leaned.push(a);
+      pose.axes.push(axis);
       return;
     }
-    if(step!=='save'||!pose.leaned)throw Error('请先采集倾斜姿态');
-    const s=mountSample(S.tele),angle=s&&mountAngle(pose.a,s.a);
-    if(angle==null||angle>3)throw Error('请先让箭体回到竖直并保持静止');
-    const ack=await command('mount_config',{source_id:source,direction:pose.direction,upright:pose.a,leaned:pose.leaned,bias:pose.bias},3500,t);
+    if(step!=='save'||pose.leaned.length!==4)throw Error('请先完成四个方向的采集');
+    const returned=await sampleMountPose(t,source,epoch);
+    const angle=mountAngle(pose.a,returned.a);
+    if(angle==null||angle>3||returned.bias.some((v,i)=>Math.abs(v-pose.bias[i])>5))
+      throw Error('请先让箭体回到竖直并保持静止');
+    const ack=await command('mount_config',{source_id:source,upright:pose.a,leaned:pose.leaned,bias:pose.bias},3500,t);
     mountPose=null;
     await waitTelemetry(p=>p.epoch>=ack.epoch&&p.config_rev>=ack.config_rev&&p.control.source_id===source&&
       p.control.mount_reference_ready===true,2500,t);
@@ -577,7 +594,7 @@ function render(){
   window.dispatchEvent(new CustomEvent('tvc-native-state',{detail:{
     mode:S.mode,connecting:S.connecting,tele:S.tele,lastRx:S.lastRx,operation:S.operation?.kind||'',stopping:S.stopping,
     heartbeat:S.heartbeat,autoFanWanted:S.autoFanWanted,autoThrottleWanted:S.autoThrottleWanted,
-    mountBaseline:!!pose,mountTilted:!!pose?.leaned,mountError,mountAngle:sample?mountAngle(pose.a,sample.a):null,
+    mountBaseline:!!pose,mountCount:pose?.leaned.length??0,mountError,mountAngle:sample?mountAngle(pose.a,sample.a):null,
   }}));
 }
 let nativeTimer=null;

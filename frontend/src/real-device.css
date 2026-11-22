@@ -38,11 +38,8 @@
 .imu-mount-compass{display:grid;grid-template-columns:repeat(3,1fr);grid-template-areas:". up ." "left pivot right" ". down .";gap:4px;align-items:center;text-align:center}
 .imu-mount-compass .up{grid-area:up}.imu-mount-compass .down{grid-area:down}.imu-mount-compass .left{grid-area:left}.imu-mount-compass .right{grid-area:right}
 .imu-mount-pivot{grid-area:pivot;color:#69848f;font-size:13px}
-.imu-mount-compass label{position:relative;display:block;cursor:pointer}
-.imu-mount-compass input{position:absolute;opacity:0}
-.imu-mount-compass label span{display:block;border:1px solid #344653;border-radius:5px;padding:6px 2px;color:#d4e0e4;font-size:12px;white-space:nowrap}
-.imu-mount-compass input:checked+span{background:#244750;border-color:#73bfc2;color:#e6f6f6}
-.imu-mount-compass input:focus-visible+span{outline:2px solid #b0e5e8;outline-offset:2px}
-.imu-mount-compass input:disabled+span{opacity:.75;cursor:default}
+.imu-mount-compass span:not(.imu-mount-pivot){display:block;border:1px solid #344653;border-radius:5px;padding:6px 2px;color:#d4e0e4;font-size:12px;white-space:nowrap}
+.imu-mount-compass span[aria-current=step]{background:#244750;border-color:#73bfc2;color:#e6f6f6}
+.imu-mount-compass span[data-captured=true]{color:#96d4ae}
 .imu-mount-steps{padding-left:20px;color:#b6c8d2;font-size:13px;line-height:1.75}
 @media(max-width:650px){.imu-mount-layout{grid-template-columns:1fr}.imu-mount-directions{max-width:225px}}

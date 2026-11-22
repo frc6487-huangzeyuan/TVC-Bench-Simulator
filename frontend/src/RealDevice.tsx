@@ -11,7 +11,7 @@ import type {DeviceModelBody} from './devicePose';
 type Engine=Record<string,(...args:any[])=>any>;
 type Packet={v:number;type:string;seq:number;t_us:number;boot:string;firmware:string;state:string;fault:string;warning?:string;calibrating:boolean;operating_mode:string;
  control_imu?:any;imus?:any[];imu2?:any;control?:any;outputs?:any;world?:any;config_rev?:number};
-type Snapshot={mode:string|null;connecting:boolean;tele:Packet|null;lastRx:number;operation:string;stopping:number;heartbeat:boolean;autoFanWanted:boolean;autoThrottleWanted:boolean;mountBaseline?:boolean;mountTilted?:boolean;mountError?:string;mountAngle?:number|null};
+type Snapshot={mode:string|null;connecting:boolean;tele:Packet|null;lastRx:number;operation:string;stopping:number;heartbeat:boolean;autoFanWanted:boolean;autoThrottleWanted:boolean;mountBaseline?:boolean;mountCount?:number;mountError?:string;mountAngle?:number|null};
 type Entry={id:string;status:string;transport:string;count:number;started_utc:string;firmware?:string};
 type Live={packet:Packet;transport:'usb'|'wifi';received:number};
 type Point={time:number;x:number;y:number};
@@ -43,7 +43,6 @@ export default function RealDevice({backendConnected,onActivityChange}:{backendC
  const [records,setRecords]=useState<Entry[]>([]),[recording,setRecording]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
  const [servoX,setServoX]=useState(180),[servoY,setServoY]=useState(0),[motor,setMotor]=useState(25),[autoMotor,setAutoMotor]=useState(0),[propConfirmed,setPropConfirmed]=useState(false);
  const [showServoCalibration,setShowServoCalibration]=useState(false);
- const [mountDirection,setMountDirection]=useState(0);
  const [torqueValues,setTorqueValues]=useState<Record<string,string>>({});
  const [feedforward,setFeedforward]=useState<string[]>(Array(6).fill('0'));
  const [targetX,setTargetX]=useState('0'),[targetY,setTargetY]=useState('0');
@@ -95,16 +94,16 @@ export default function RealDevice({backendConnected,onActivityChange}:{backendC
  const torqueReady=ready&&attitude&&world&&tele?.control?.mount_ready&&tele?.control?.tilt_valid;
  const targetsValid=[targetX,targetY].every(v=>v.trim()!==''&&Number.isFinite(Number(v))&&Math.abs(Number(v))<=20);
  const cg=tele?.outputs?.cg_servo as CgServo|undefined,cgMoving=!!cg?.direction,cgJogging=snap?.operation==='cg-jog';
- const mountSupported=tele?.control?.mount_method==='GUIDED_TILT',mountSaved=tele?.control?.mount_reference_ready===true;
+ const mountSupported=tele?.control?.mount_method==='GUIDED_TILT_4',mountSaved=tele?.control?.mount_reference_ready===true;
  const canMount=!!(fresh&&mountSupported&&attitude&&tele?.control_imu?.valid&&!opBusy&&!tele.calibrating&&!outputActive&&!cg?.enabled);
- const mountAngle=snap?.mountAngle,hasUpright=!!snap?.mountBaseline,hasLean=!!snap?.mountTilted;
- const mountDirectionHint=mountDirections[mountDirection][2];
- const mountHint=!fresh?'连接飞控后可标定。':!mountSupported?'引导式标定需要 2.5.9 或支持该功能的新版固件。':
+ const mountAngle=snap?.mountAngle,hasUpright=!!snap?.mountBaseline;
+ const mountCount=snap?.mountCount??0,nextDirection=mountDirections[mountCount],allTilted=mountCount===mountDirections.length;
+ const mountHint=!fresh?'连接飞控后可标定。':!mountSupported?'四向标定需要 2.5.12 或支持该功能的新版固件。':
   !attitude?'请先切换到姿态回中模式。':outputActive||cg?.enabled?'请先点击「全部停止」。':
   !tele?.control_imu?.valid?'等待当前 IMU 的有效数据。':tele.calibrating?'正在静止校准，请等待结束。':
-  snap?.operation==='mount-save'?'正在等待飞控确认保存…':snap?.operation?.startsWith('mount-')?'正在采集，请保持静止…':snap?.mountError?snap.mountError:
-  hasLean?'倾斜姿态已采集，请回到竖直，静止后保存。':hasUpright?'竖直姿态已采集，请沿所选方向倾斜。':
-  mountSaved?'当前 IMU 已保存安装方向。可小幅向所选轴试倾，核对 X/Y 读数。':'让箭体竖直，静止后采集。';
+  snap?.operation==='mount-save'?'正在校验回正并保存，请保持竖直静止…':snap?.operation?.startsWith('mount-')?'正在采集，请保持静止…':snap?.mountError?snap.mountError:
+  allTilted?'四个方向已采集，请回到竖直，静止后保存。':hasUpright?`已采集 ${mountCount}/4。下一方向 ${nextDirection?.[1]}。`:
+  mountSaved?'当前 IMU 已保存安装方向。可沿标记的轴小幅试倾，核对 X/Y 读数。':'让箭体竖直，静止后采集。';
  const canAdjustCg=cg?.max_us===2000&&ready&&!armed&&!arming&&!opBusy;
  const canJogCg=cg?.max_us===2000&&cg.enabled&&ready&&!armed&&!arming&&(!opBusy||cgJogging);
  const servoUs=tele?.outputs?.servo_us,rotation=tele?.world?.r_bw;
@@ -179,24 +178,26 @@ export default function RealDevice({backendConnected,onActivityChange}:{backendC
   <section className="panel imu-mount" aria-labelledby="imu-mount-title">
    <div className="real-heading"><div><h2 id="imu-mount-title">IMU 安装方向标定</h2><p>{tele?.control?.source_id?'当前控制源 · IMU'+tele.control.source_id:'每路 IMU 单独标定'}</p></div><span className="status-pill">{mountSaved?'方向已保存':!fresh?'等待设备':mountSupported?'待标定':'固件待更新'}</span></div>
    <div className="imu-mount-layout">
-    <fieldset className="imu-mount-directions" disabled={opBusy||hasLean}>
+    <fieldset className="imu-mount-directions">
      <legend>箭头倾斜方向 · 台架俯视</legend>
      <div className="imu-mount-compass">{mountDirections.map(([direction,label,detail,position])=>
-      <label key={direction} className={position} title={detail}><input type="radio" name="mount-direction" checked={mountDirection===direction} onChange={()=>setMountDirection(direction)}/><span>{label}</span></label>)}
+      <span key={direction} className={position} title={detail} aria-current={hasUpright&&direction===mountCount?'step':undefined}
+        data-captured={direction<mountCount}>{label}{direction<mountCount?' ✓':''}</span>)}
       <span className="imu-mount-pivot" aria-hidden="true">●</span>
      </div>
     </fieldset>
     <div>
-     <p className="field-note">从上方看，把内轴轴承连线上靠近 Type-C 的一端对准图的上方。选择一侧，绕与所选连线垂直的另一根轴移动箭头。</p>
-     <ol className="imu-mount-steps"><li>箭体竖直静止，采集参考。</li><li>{mountDirectionHint}，倾斜约 15° 后保持静止。可采集范围 8～30°。</li><li>回到竖直，保持静止后保存到当前 IMU。</li></ol>
+     <p className="field-note">从上方看，把内轴轴承连线上靠近 Type-C 的一端对准图的上方。按图示方向移动箭头。</p>
+     <ol className="imu-mount-steps"><li>箭体竖直静止，采集参考。</li><li>依次采集 +X、−X、+Y、−Y。每次倾斜约 15° 后保持静止，可采集范围 8～30°。</li><li>四向采完后回到竖直，保持静止并保存到当前 IMU。</li></ol>
+     {hasUpright&&nextDirection&&<p className="field-note">本次倾斜 <b>{nextDirection[1]}</b> · {nextDirection[2]}</p>}
      {hasUpright&&<p className="field-note">相对竖直倾角 <b>{format(mountAngle,1)}°</b></p>}
      {mountSaved&&tele?.control?.tilt_valid&&<p className="field-note">当前倾向 <b>X {format(tele.control.error_deg?.[1],1)}° · Y {format(tele.control.error_deg?.[0],1)}°</b></p>}
     </div>
    </div>
    <div className="real-actions">
     <button className="button secondary compact" disabled={!canMount||hasUpright} onClick={()=>invoke('','captureMount','upright')}>① 采集竖直</button>
-    <button className="button secondary compact" disabled={!canMount||!hasUpright||hasLean} onClick={()=>invoke('','captureMount','leaned',mountDirection)}>② 采集倾斜</button>
-    <button className="button primary compact" disabled={!canMount||!hasLean||mountAngle==null||mountAngle>3} onClick={()=>invoke('安装方向已由飞控确认保存。','captureMount','save')}>③ 回正并保存</button>
+    <button className="button secondary compact" disabled={!canMount||!hasUpright||!nextDirection} onClick={()=>invoke('','captureMount','leaned',mountCount)}>{nextDirection?'② 采集 '+nextDirection[1]:'② 四向采集完成'}</button>
+    <button className="button primary compact" disabled={!canMount||!allTilted||mountAngle==null||mountAngle>3} onClick={()=>invoke('安装方向已由飞控确认保存。','captureMount','save')}>③ 回正并保存</button>
     {hasUpright&&<button className="button secondary compact" disabled={opBusy} onClick={()=>engine.current?.resetMount()}>重新采集</button>}
    </div>
    <p className="field-note" role="status">{mountHint}</p>
