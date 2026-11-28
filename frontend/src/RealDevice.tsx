@@ -1,4 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
+import BenchDevice from './BenchDevice';
 import {Activity,Download,Square,Usb,Wifi} from 'lucide-react';
 import {CartesianGrid,Line,LineChart,ResponsiveContainer,Tooltip,XAxis,YAxis} from 'recharts';
 import ServoCalibrationPanel,{type ServoCalibration} from './ServoCalibrationPanel';
@@ -36,7 +37,7 @@ const mountDirections=[
  [3,'→ −Y','沿外轴轴承连线，朝图示右侧','right'],
 ] as const;
 
-export default function RealDevice({backendConnected,onActivityChange}:{backendConnected:boolean;onActivityChange:(active:boolean)=>void}){
+function LegacyRealDevice({backendConnected,onActivityChange}:{backendConnected:boolean;onActivityChange:(active:boolean)=>void}){
  const engine=useRef<Engine|null>(null),socket=useRef<WebSocket|null>(null),liveRef=useRef<Live|null>(null),recordId=useRef(''),trendKey=useRef('');
  const [model,setModel]=useState<DeviceModelBody[]|null>(null),[modelError,setModelError]=useState('');
  const [snap,setSnap]=useState<Snapshot|null>(null),[live,setLive]=useState<Live|null>(null),[now,setNow]=useState(performance.now()),[points,setPoints]=useState<Point[]>([]);
@@ -278,4 +279,21 @@ export default function RealDevice({backendConnected,onActivityChange}:{backendC
   </section>
   <section className="panel real-records"><div className="real-heading"><div><h2>真实数据记录</h2><p>JSONL 保留完整原始遥测；CSV 导出常用字段。</p></div></div>{records.length?<div className="real-record-list">{records.map(r=><div key={r.id}><span><b>{r.id}</b><small>{r.transport.toUpperCase()} · {r.count} 帧 · {r.status==='recording'?'采集中':r.status==='stopped'?'已结束':r.status==='disconnected'?'连接中断':r.status}</small></span><div><a href={`/api/real/records/${encodeURIComponent(r.id)}/jsonl`}><Download size={13}/> JSONL</a><a href={`/api/real/records/${encodeURIComponent(r.id)}/csv`}><Download size={13}/> CSV</a></div></div>)}</div>:<p className="field-note">尚无真实采集记录。</p>}</section>
  </div>;
+}
+
+
+export default function RealDevice(props:Parameters<typeof LegacyRealDevice>[0]) {
+ const [flavor,setFlavor]=useState<'legacy'|'bench'>('legacy');
+ const [active,setActive]=useState(false);
+ const onActivity=useCallback((value:boolean)=>{setActive(value);props.onActivityChange(value);},[props.onActivityChange]);
+ return <>
+  <section className="panel real-heading" aria-label="飞控协议选择">
+   <div><h2>飞控类型</h2><p>按设备固件选择对应的控制协议。</p></div>
+   <div className="real-actions">
+    <button className={`button ${flavor==='legacy'?'primary':'secondary'}`} disabled={active} onClick={()=>setFlavor('legacy')}>旧版飞控 · 协议 10</button>
+    <button className={`button ${flavor==='bench'?'primary':'secondary'}`} disabled={active} onClick={()=>setFlavor('bench')}>双环台架 0.1.9</button>
+   </div>
+  </section>
+  {flavor==='bench'?<BenchDevice backendConnected={props.backendConnected} onActivityChange={onActivity}/>:<LegacyRealDevice {...props} onActivityChange={onActivity}/>}
+ </>;
 }

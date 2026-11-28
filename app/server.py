@@ -11,6 +11,7 @@ from .tuning import TuningManager,TuningRequest,GAINS,ACTIVE
 from .real_recording import RealRecorder,export_csv
 from .real_transport import device_info,proxy_device,allowed_local_origin
 from .native_console import native_control,console_asset
+from .bench_control import router as bench_control_router
 
 manager=None
 tuner=None
@@ -53,6 +54,8 @@ class RecordStart(BaseModel):transport:str
 def wrap_error(fn):
     try:return fn()
     except (ValueError,FileNotFoundError,PermissionError) as e:raise HTTPException(400,str(e))
+
+app.include_router(bench_control_router)
 
 @app.get('/api/bootstrap')
 def bootstrap():

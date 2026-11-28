@@ -184,3 +184,10 @@ Studio 集成验证位于 `tools/check_studio.py`。它会编译控制器、创�
 - 实物页「零位与行程标定」读取飞控 2.5.2 的 control.servo_travel 能力并显示单轴工作流。点按或长按 ±5 / ±20 µs 按钮。记录零位后移动两侧，保存以设备返回的三点与 config_rev 验证。旧固件可继续使用方向和原始零位设置。虚拟飞控接入 Studio 的浏览器验证与模拟重启结果记录在 D:\Code\TVC-Build\servo-travel-1794834567294，实物行程须现场核对。
 
 - 实物轴程标定为方位、俯仰各提供两个点动按钮。飞控 2.5.3 支持显式确认两侧端点，旧版继续兼容自动记录。只有成功保存新三点才替换该轴记录。界面回读飞控的已保存范围与生效范围，飞控断电重启自动加载。
+
+
+## 独立双环台架飞控接入
+
+「真实飞控」页增加「双环台架 0.1.9」选择项。新面板直接使用独立工程的原生 CRC/NDJSON 协议、实测角度/PWM 映射、重心、曲线与 CAD 视图，通过 Web Serial 或本机 Wi-Fi 桥接连接设备。旧协议 10 面板继续保留。连接期间禁止切换协议，后端断开时通知控制台停止连接。
+
+独立源码在 [TVC-Flight-Controller 的新分支](https://github.com/frc6487-huangzeyuan/TVC-Flight-Controller/tree/codex/bench-control-0.1.9/TVC-Bench-Control)。Studio 本分支仅增加控制台接入，不使用仿真来代替真实舵角。前端构建、后台 Chrome、TCP/HTTP/SSE 回执、断开与资源加载已检查，协议测试数据来自本机固定测试端点，真实板卡和物理回正尚未验收。

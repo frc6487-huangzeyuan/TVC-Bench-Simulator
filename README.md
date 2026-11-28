@@ -201,3 +201,10 @@ base（固定外框）
 - [Nedal Aluminium 6063 数据表](https://nedal.com/images/Files__pdfs/legeringen/nedal_datasheet_6063.pdf)：铝型材密度 2700kg/m³，合金具体牌号仍未核实。
 
 生成项目位于 `D:\Code\TVC-Simulation`；原始模型仍位于 `C:\Projects`。本次只保存了已备份的 `03-重力模块舵机.SLDASM` 和 `04-总装配.SLDASM` 的引用修复，没有修改 CAD 材料、尺寸或飞控固件。
+
+
+## 独立双环台架飞控接入
+
+「真实飞控」页增加「双环台架 0.1.9」选择项。新面板直接使用独立工程的原生 CRC/NDJSON 协议、实测角度/PWM 映射、重心、曲线与 CAD 视图，通过 Web Serial 或本机 Wi-Fi 桥接连接设备。旧协议 10 面板继续保留。连接期间禁止切换协议，后端断开时通知控制台停止连接。
+
+独立源码在 [TVC-Flight-Controller 的新分支](https://github.com/frc6487-huangzeyuan/TVC-Flight-Controller/tree/codex/bench-control-0.1.9/TVC-Bench-Control)。Studio 本分支仅增加控制台接入，不使用仿真来代替真实舵角。前端构建、后台 Chrome、TCP/HTTP/SSE 回执、断开与资源加载已检查，协议测试数据来自本机固定测试端点，真实板卡和物理回正尚未验收。
