@@ -1,5 +1,7 @@
 # TVC Studio 0.1.2 · 飞控仿真实验室
 
+2026-11-29 飞控 2.5.22：普通 PID 保留低幅制动并使用受限方位投影，推力力矩模式修正 X/Y 阻尼坐标；目标联动油门收敛时最低请求为所配置的基础油门。起动仍从零限速上升，停止和故障沿用停止语义。工作工程仍为 `D:/Code/TVC_Electronics-legacy/TVC_Electronics`。优化前源码保存在两个 GitHub 仓库的 `codex/oscillation-baseline-20261129`；优化在 `codex/oscillation-continuous-feedback-20261129`。移动电机质量、重心变化、执行器滞后和反作用均需单独考虑；完整依据见飞控工程的 `docs/oscillation-review-20261129.md`，不能以软件检查代替实物结论。
+
 双击本目录的 **TVC Studio.exe** 启动现代界面的本地仿真应用。也可以使用 `启动TVC Studio.cmd`。优先使用本机 Chrome，独立浏览器资料保存在 `work/chrome-profile/`。运行地址为 <http://127.0.0.1:18768>，仅监听本机。
 
 2026-11-29：本独立旧版工程接入 `D:/Code/TVC_Electronics-legacy/TVC_Electronics` 的 2.5.13、协议 10。在「真实飞控」新增 GPIO7 配重舵机启用、按住调节、松开保持及停用；电机解锁后不能移动配重。方位滑块工作区间为原手动刻度 180°～360°，与设备回传的有效标定范围取交集；2.5.13 固件的自动回中共用该约束。设备仍报告旧范围时页面提示刷写，源码更新不等于设备更新。保留原配重 PWM 范围 500～2000 µs，未新增自动配重闭环。
