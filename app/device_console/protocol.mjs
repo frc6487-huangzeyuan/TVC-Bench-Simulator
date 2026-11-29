@@ -9,14 +9,7 @@ export class LineDecoder{
   push(bytes,onLine,onError){const chunk=typeof bytes==='string'?bytes:this.decoder.decode(bytes,{stream:true});for(const c of chunk){if(c==='\n'){if(this.discard)onError(new Error('FRAME_TOO_LONG'));else if(this.buffer.trim()&&!this.buffer.startsWith('#IMU1 ')){try{onLine(decodeFrame(this.buffer.replace(/\r$/,'')));}catch(e){onError(e);}}this.buffer='';this.discard=false;}else if(!this.discard){this.buffer+=c;if(this.buffer.length>MAX_FRAME){this.buffer='';this.discard=true;}}}}
 }
 const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
-export function servoAngleToUs(angle,channel,limits){
- const range=channel===0?360:270,n=Number(angle);
- const calibrated=Array.isArray(limits)&&limits.length===2&&limits.every(Number.isFinite)&&limits[0]<=limits[1];
- const [low,high]=calibrated?limits:channel===1?[100,170]:[0,360];
- if(!Number.isFinite(n)||n<low-1e-6||n>high+1e-6)
-   throw new Error(!calibrated&&channel===1?'俯仰限位：−35～+35°':'舵机角度超出范围');
- return Math.round(500+Math.max(low,Math.min(high,n))*2000/range);
-}
+export function servoAngleToUs(angle,channel){const range=channel===0?360:270;const n=Number(angle),low=channel===1?85:0,high=channel===1?185:360;if(!Number.isFinite(n)||n<low||n>high)throw new Error(channel===1?'俯仰限位：中位 ±50°（85～185°）':'舵机角度超出范围');return Math.round(500+n*2000/range);}
 export function servoUsToAngle(us,channel){return (Number(us)-500)*(channel===0?360:270)/2000;}
 export function validatePidSettings(c){
   for(const key of ['kp_x','ki_x','kd_x','kp_y','ki_y','kd_y'])if(!Number.isFinite(c[key])||c[key]<0||c[key]>(key.startsWith('kp')?10:2))throw new Error('PID 参数超出试调范围');
@@ -68,27 +61,13 @@ export function isTelemetry(p){
   if(!Array.isArray(w.r_bw)||w.r_bw.length!==9||!w.r_bw.every(Number.isFinite))return false;
   if(w.valid&&(!p.calibrated||!p.control_imu.valid||!p.control_imu.calibrated||w.reference_id<1))return false;
   if(!p.control||typeof p.control.auto_motor_allowed!=='boolean'||p.control.geometry!=='AZIMUTH_ELEVATION'||typeof p.control.mount_ready!=='boolean'||typeof p.control.tilt_valid!=='boolean')return false;
+  if(p.control.thrust_direction!==undefined&&(!['EXHAUST','INTAKE'].includes(p.control.thrust_direction)||![1,-1].includes(p.control.thrust_sign)))return false;
+  if(p.control.tilt_target_deg!==undefined&&(!Array.isArray(p.control.tilt_target_deg)||p.control.tilt_target_deg.length!==2||!p.control.tilt_target_deg.every(v=>Number.isFinite(v)&&Math.abs(v)<=20.001)))return false;
+  if(p.control.tilt_target_active!==undefined&&(typeof p.control.tilt_target_active!=='boolean'||typeof p.control.tilt_target_reached!=='boolean'||!['VECTOR_PID','THRUST_TORQUE'].includes(p.control.tilt_target_mode)||!Array.isArray(p.control.tilt_target_error_deg)||p.control.tilt_target_error_deg.length!==2||!p.control.tilt_target_error_deg.every(Number.isFinite)))return false;
   const o=p.outputs;
   if(!o||typeof o.servo_enabled!=='boolean'||!Array.isArray(o.servo_us)||o.servo_us.length!==2||!o.servo_us.every(Number.isFinite)||typeof o.esc_armed!=='boolean'||typeof o.esc_arming!=='boolean'||typeof o.esc_configured!=='boolean'||typeof o.esc_signal_enabled!=='boolean'||!Number.isFinite(o.esc_us))return false;
   if(o.servo_range_deg?.[0]!==360||o.servo_range_deg?.[1]!==270)return false;
-  const torque=p.control.thrust_torque;
-  if(torque!==undefined){
-    const pair=v=>Array.isArray(v)&&v.length===2&&v.every(Number.isFinite);
-    if(!torque||!['active','prepared','limited'].every(k=>typeof torque[k]==='boolean')||
-       !['target_deg','lean_deg','requested_nm','allocated_nm'].every(k=>pair(torque[k]))||
-       !Number.isFinite(torque.throttle_target_pct)||torque.throttle_target_pct<0||torque.throttle_target_pct>100)return false;
-    if(torque.azimuth_rewind!==undefined&&typeof torque.azimuth_rewind!=='boolean')return false;
-    if(torque.active&&(!torque.prepared||!p.control.auto_enabled||!o.servo_enabled||!o.esc_armed||
-       o.esc_arming||p.operating_mode!=='ATTITUDE'||p.fault||!w.valid))return false;
-  }
-  const cg=o.cg_servo;
-  if(cg!==undefined){
-    if(!cg||typeof cg.enabled!=='boolean'||![-1,0,1].includes(cg.direction)||!Number.isInteger(cg.command_us)||cg.command_us<500||cg.command_us>2500)return false;
-    if(!cg.enabled&&cg.direction!==0)return false;
-    if(cg.max_us!==undefined&&(!Number.isInteger(cg.max_us)||cg.max_us<=500||cg.max_us>2500||cg.command_us>cg.max_us))return false;
-    if((cg.min_deg!==undefined||cg.max_deg!==undefined)&&
-       (!Number.isFinite(cg.min_deg)||!Number.isFinite(cg.max_deg)||cg.min_deg>=cg.max_deg))return false;
-  }
+  if(o.servo_output_range_deg!==undefined&&(!Array.isArray(o.servo_output_range_deg)||o.servo_output_range_deg.length!==2||o.servo_output_range_deg[0]!==360||o.servo_output_range_deg[1]!==180))return false;
   if(o.esc_configured&&(!Number.isInteger(o.esc_stop_us)||o.esc_stop_us<900||o.esc_stop_us>2100||!Number.isInteger(o.esc_min_us)||o.esc_min_us<900||o.esc_min_us>=o.esc_stop_us||!Number.isInteger(o.esc_max_us)||o.esc_max_us<=o.esc_stop_us||o.esc_max_us>2100))return false;
   if((o.esc_armed||o.esc_arming)&&(!o.esc_configured||!o.esc_signal_enabled))return false;
   const tt=p.control.tilt_throttle;
@@ -103,10 +82,10 @@ export function validateEscConfig(c){for(const key of ['stop_us','min_us','max_u
 export function canOperate(packet,ageMs){return !!(isTelemetry(packet)&&packet.operating_mode==='MANUAL'&&ageMs<TRANSPORT_GRACE_MS&&!packet.fault&&!packet.calibrating&&packet.control_imu.valid);}
 export function controlLeaseValid(start,current){return start.generation===current.generation&&start.session===current.session&&current.heartbeatEnabled===true&&current.hidden===false;}
 export class DemoDevice{
-  constructor(session){this.session=session;this.boot='simulation-only';this.seq=0;this.epoch=0;this.rev=0;this.start=performance.now();this.fault='';this.operatingMode='ATTITUDE';this.servo=false;this.auto=false;this.autoMotorAllowed=false;this.x=1500;this.y=1500;this.config=null;this.armed=false;this.armingAt=0;this.us=0;this.signal=false;this.calibrateUntil=0;this.worldReady=false;this.referenceId=0;this.referenceAt=performance.now();this.yawZero=0;this.source=2;this.tiltThrottle={enabled:false,base_pct:0,gain_pct_deg:1,max_pct:30,deadband_deg:2,ramp_pct_s:10,rate_gain_pct_dps:0,rate_dps:0,tilt_deg:0,target_pct:0,output_pct:0};}
+  constructor(session){this.session=session;this.boot='simulation-only';this.seq=0;this.epoch=0;this.rev=0;this.start=performance.now();this.fault='';this.operatingMode='ATTITUDE';this.servo=false;this.auto=false;this.autoMotorAllowed=false;this.x=1500;this.y=1500;this.config=null;this.armed=false;this.armingAt=0;this.us=0;this.signal=false;this.calibrateUntil=0;this.worldReady=false;this.referenceId=0;this.referenceAt=performance.now();this.yawZero=0;this.source=2;this.thrustDirection='EXHAUST';this.tiltTarget=[0,0];this.tiltThrottle={enabled:false,base_pct:0,gain_pct_deg:1,max_pct:30,deadband_deg:2,ramp_pct_s:10,rate_gain_pct_dps:0,rate_dps:0,tilt_deg:0,target_pct:0,output_pct:0};}
   stopServo(){if(this.tiltThrottle.enabled)this.stopEsc();this.servo=false;this.auto=false;this.epoch++;}
   stopEsc(){this.tiltThrottle.enabled=false;this.tiltThrottle.output_pct=0;this.armed=false;this.armingAt=0;this.epoch++;this.us=this.signal?(this.config?.stop_us??0):0;}
-  stop(){this.autoMotorAllowed=false;this.stopServo();this.stopEsc();}
+  stop(){this.autoMotorAllowed=false;this.tiltTarget=[0,0];this.stopServo();this.stopEsc();}
   motorAllowed(){return this.operatingMode==='MANUAL'||(this.operatingMode==='ATTITUDE'&&this.autoMotorAllowed&&this.worldReady);}
   command(p){let ok=true,reason='ACCEPTED';
     if(!['hello','heartbeat','keepalive','stop','servo_disable','esc_stop','auto_disable','auto_motor_disable','tilt_throttle_disable'].includes(p.cmd)&&p.epoch!==this.epoch){ok=false;reason='OLD_EPOCH';}
@@ -126,9 +105,11 @@ export class DemoDevice{
 
     else if(p.cmd==='auto_motor_enable'){if(this.operatingMode!=='ATTITUDE'){ok=false;reason='MODE_LOCKED';}else if(!this.worldReady||this.fault||this.calibrateUntil){ok=false;reason='NOT_READY';}else{this.autoMotorAllowed=true;this.epoch++;}}
     else if(p.cmd==='auto_motor_disable'){if(this.operatingMode!=='ATTITUDE'){ok=false;reason='MODE_LOCKED';}else{this.autoMotorAllowed=false;this.stopEsc();}}
-    else if(p.cmd==='auto_enable'){if(this.operatingMode!=='ATTITUDE'){ok=false;reason='MODE_LOCKED';}else if(!this.worldReady||this.fault||((this.armed||this.armingAt)&&!this.autoMotorAllowed)){ok=false;reason='NOT_READY';}else if(p.tilt_throttle&&(!this.armed||!this.autoMotorAllowed)){ok=false;reason='THROTTLE_NOT_READY';}else{this.tiltThrottle.enabled=!!p.tilt_throttle;this.servo=true;this.auto=true;this.epoch++;this.x=this.y=1500;}}
+    else if(p.cmd==='auto_enable'){if(this.operatingMode!=='ATTITUDE'){ok=false;reason='MODE_LOCKED';}else if(!this.worldReady||this.fault||((this.armed||this.armingAt)&&!this.autoMotorAllowed)){ok=false;reason='NOT_READY';}else if(p.tilt_throttle&&(!this.armed||!this.autoMotorAllowed)){ok=false;reason='THROTTLE_NOT_READY';}else{this.tiltThrottle.enabled=!!p.tilt_throttle;this.servo=true;this.auto=true;this.tiltTarget=[0,0];this.epoch++;this.x=this.y=1500;}}
     else if(p.cmd==='auto_disable'){if(this.operatingMode!=='ATTITUDE'){ok=false;reason='MODE_LOCKED';}else this.stop();}
+    else if(p.cmd==='attitude_target'){if(this.operatingMode!=='ATTITUDE'||!this.auto||!this.servo){ok=false;reason='TARGET_NOT_READY';}else if(!Number.isFinite(p.x_deg)||!Number.isFinite(p.y_deg)||Math.abs(p.x_deg)>20||Math.abs(p.y_deg)>20){ok=false;reason='TARGET_RANGE';}else this.tiltTarget=[p.x_deg,p.y_deg];}
     else if(p.cmd==='select_imu'){if(![1,2].includes(p.source)){ok=false;reason='INVALID_IMU_SOURCE';}else if(p.source===this.source){reason='IMU_SOURCE_UNCHANGED';}else{this.stop();this.source=p.source;this.worldReady=false;this.calibrateUntil=performance.now()+3000;this.epoch++;reason='IMU_SOURCE_SELECTED';}}
+    else if(p.cmd==='thrust_direction'){if(!['EXHAUST','INTAKE'].includes(p.mode)){ok=false;reason='THRUST_DIRECTION';}else if(this.servo||this.armed||this.armingAt){ok=false;reason='STOP_OUTPUTS_FIRST';}else{this.thrustDirection=p.mode;this.rev++;this.epoch++;reason='THRUST_DIRECTION_SET';}}
     else{ok=false;reason='UNKNOWN_COMMAND';}
     return {v:VERSION,type:'ack',seq:++this.seq,request_seq:p.seq,session:this.session,boot:this.boot,ok,reason,epoch:this.epoch,config_rev:this.rev,firmware:'SIMULATION / 模拟'};
   }
@@ -147,9 +128,9 @@ export class DemoDevice{
     controlImu.control_source=true;imu1.control_source=this.source===1;
     return {v:VERSION,type:'telemetry',seq:++this.seq,session:this.session,boot:this.boot,t_us:Math.round(t*1e6),firmware:'SIMULATION / 模拟',fault:this.fault,epoch:this.epoch,config_rev:this.rev,state:this.armingAt?'ARMING':this.armed?'ARMED':this.servo?'SERVO_TEST':'DISARMED',operating_mode:this.operatingMode,calibrating:now<this.calibrateUntil,calibrated:this.worldReady,imu_count:1,
       control_source:this.source,control_source_name:'IMU'+this.source,
-      world,control:{auto_enabled:this.auto,auto_motor_allowed:this.autoMotorAllowed,error_deg:[roll,pitch],zero_deg:[0,0],source_id:this.source,source_address:this.source===1?0x68:0x69,tilt_throttle:{...this.tiltThrottle},geometry:'AZIMUTH_ELEVATION',mount_ready:this.worldReady,tilt_valid:this.worldReady},
+      world,control:{auto_enabled:this.auto,auto_motor_allowed:this.autoMotorAllowed,error_deg:[roll,pitch],zero_deg:[0,0],thrust_direction:this.thrustDirection,thrust_sign:this.thrustDirection==='INTAKE'?-1:1,tilt_target_active:this.auto&&this.servo,tilt_target_reached:this.auto&&this.servo&&Math.hypot(this.tiltTarget[0]-pitch,this.tiltTarget[1]-roll)<=1,tilt_target_mode:'VECTOR_PID',tilt_target_deg:[...this.tiltTarget],tilt_target_error_deg:[this.tiltTarget[0]-pitch,this.tiltTarget[1]-roll],source_id:this.source,source_address:this.source===1?0x68:0x69,tilt_throttle:{...this.tiltThrottle},geometry:'AZIMUTH_ELEVATION',mount_ready:this.worldReady,tilt_valid:this.worldReady},
       sample_hz:200,bad_frames:0,
-      outputs:{servo_enabled:this.servo,servo_us:[this.x,this.y],servo_range_deg:[360,270],esc_configured:!!this.config,esc_signal_enabled:this.signal,esc_armed:this.armed,esc_arming:!!this.armingAt,esc_us:this.us,esc_stop_us:this.config?.stop_us??0,esc_min_us:this.config?.min_us??0,esc_max_us:this.config?.max_us??0},
+      outputs:{servo_enabled:this.servo,servo_us:[this.x,this.y],servo_range_deg:[360,270],servo_output_range_deg:[360,180],esc_configured:!!this.config,esc_signal_enabled:this.signal,esc_armed:this.armed,esc_arming:!!this.armingAt,esc_us:this.us,esc_stop_us:this.config?.stop_us??0,esc_min_us:this.config?.min_us??0,esc_max_us:this.config?.max_us??0},
       imus:[imu1],control_imu:controlImu,
       imu2:{address:0x69,present:true,valid:true,tilt_valid:true,sample_t_us:Math.max(0,Math.round(t*1e6)-500),sample_hz:200,target_hz:200,sample_timeout_us:300000,status:'OK',temp_c:27.4,pitch_deg:pitch,roll_deg:roll,a_g:[0,0,1],g_dps:[0,0,0],control_source:this.source===2}};
 
@@ -165,10 +146,10 @@ export function demoWorld(roll,pitch,yaw,valid=true,referenceId=1,referenceAge=0
 }
 export function isFreshCommandTime(sentUs,nowUs){return Number.isSafeInteger(sentUs)&&sentUs>=0&&sentUs<=nowUs+100000&&nowUs<=sentUs+500000;}
 export function telemetryToCsv(records){
-  const headers=['mode','received_iso','firmware','boot_id','t_us','operating_mode','state','fault','servo_enabled','servo_x_us','servo_y_us','esc_armed','esc_us'];
+  const headers=['mode','received_iso','firmware','boot_id','t_us','operating_mode','state','fault','servo_enabled','servo_x_us','servo_y_us','esc_armed','esc_us','thrust_direction','tilt_target_active','target_x_deg','target_y_deg'];
   for(const k of ['valid','sample_t_us','pitch_deg','roll_deg','ax_g','ay_g','az_g','gx_dps','gy_dps','gz_dps','errors','missed'])headers.push('imu1_'+k);
   headers.push('world_valid','world_reference_id','world_reference_age_s','heading_absolute','gravity_correction','world_roll_deg','world_pitch_deg','world_yaw_deg','qw','qx','qy','qz','body_ax_g','body_ay_g','body_az_g','body_gx_dps','body_gy_dps','body_gz_dps','world_fx_g','world_fy_g','world_fz_g','world_ax_mps2','world_ay_mps2','world_az_mps2');
   const quote=v=>'"'+String(v??'').replaceAll('"','""')+'"';
-  const rows=records.map(p=>{const o=p.outputs,s=p.imus[0],w=p.world;return [p.mode,p.received,p.firmware,p.boot,p.t_us,p.operating_mode,p.state,p.fault,o.servo_enabled,...o.servo_us,o.esc_armed,o.esc_us,s.valid,s.sample_t_us,s.pitch,s.roll,...s.a,...s.g,s.errors,s.missed,w.valid,w.reference_id,w.reference_age_s,w.heading_absolute,w.correction_active,...w.euler_deg,...w.q_bw,...w.a_body_g,...w.gyro_body_dps,...w.f_world_g,...w.linear_world_mps2].map(quote).join(',');});
+  const rows=records.map(p=>{const o=p.outputs,s=p.imus[0],w=p.world,c=p.control||{};return [p.mode,p.received,p.firmware,p.boot,p.t_us,p.operating_mode,p.state,p.fault,o.servo_enabled,...o.servo_us,o.esc_armed,o.esc_us,c.thrust_direction,c.tilt_target_active,c.tilt_target_deg?.[0],c.tilt_target_deg?.[1],s.valid,s.sample_t_us,s.pitch,s.roll,...s.a,...s.g,s.errors,s.missed,w.valid,w.reference_id,w.reference_age_s,w.heading_absolute,w.correction_active,...w.euler_deg,...w.q_bw,...w.a_body_g,...w.gyro_body_dps,...w.f_world_g,...w.linear_world_mps2].map(quote).join(',');});
   return '\ufeff'+[headers.join(','),...rows].join('\r\n');
 }

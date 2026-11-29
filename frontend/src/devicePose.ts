@@ -15,7 +15,10 @@ export function deviceTilt(valid:boolean,rotation:unknown):[number,number]|null{
   const [x,y,z]=rotation.slice(6);
   const yz=Math.hypot(y,z);
   if(Math.hypot(x,y,z)<.5)return null;
-  return [Math.atan2(-x,yz),yz<1e-8?0:Math.atan2(-y,z)];
+  // 飞控的实物 X/Y 轴相对原模型定义交叉；三维台架与遥测使用同一交换。
+  const xAxis=Math.atan2(-y,z);
+  const yAxis=Math.atan2(-x,yz);
+  return [xAxis,yAxis];
 }
 
 export function deviceServoAngles(degrees:unknown,pwm:unknown):[number,number]|null{

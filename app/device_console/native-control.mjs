@@ -17,14 +17,15 @@ const fresh=()=>!!S.tele&&performance.now()-S.lastRx<TRANSPORT_GRACE_MS;
 const ready=()=>fresh()&&!S.tele.fault&&!S.tele.calibrating&&S.tele.control_imu?.valid;
 const outputsActive=()=>!!(S.tele&&(S.tele.outputs.servo_enabled||S.tele.outputs.cg_servo?.enabled||S.tele.outputs.esc_armed||S.tele.outputs.esc_arming));
 
-export const responseNoticeType=error=>error?.code==='RESPONSE_TIMEOUT'?'warning':'error';
 function notice(message,type=''){window.dispatchEvent(new CustomEvent('tvc-native-notice',{detail:{message,type}}));}
 const mountErrors={
   IMU_NOT_READY:'当前 IMU 没有新鲜采样，请检查连接与采样状态',
   MOUNT_POSE_RANGE:'设备拒绝标定数据，请重新采集竖直与倾斜姿态',
+  MOUNT_FOUR_POSES_REQUIRED:'请先采集 +X、−X、+Y、−Y 四个方向',
+  MOUNT_DIRECTIONS_INCONSISTENT:'四个倾斜方向不一致，请按台架俯视图重新采集',
   MOUNT_RETURN_UPRIGHT:'请让箭体回到竖直并保持静止，再保存',
 };
-function describeReason(reason){if(reason==='FAULT_REQUIRES_RESTART')return `重新校准被当前故障拒绝；原始 fault：${S.tele?.fault||'未知，请查看原始故障码区域'}`;return ({ELEVATION_CENTER_AT_LIMIT:'俯仰中位必须留出双向行程，请远离端点或重新记录三点',ELEVATION_LIMIT:'俯仰命令超出设备当前限位，请检查固件版本',THROTTLE_NOT_READY:'自动油门尚未就绪',AUTO_THROTTLE_ACTIVE:'自动油门正在接管电机',THROTTLE_CONFIG:'自动油门参数无效',IMU_NOT_FOUND:'目标 IMU 未检测到，已保留原数据源',INVALID_IMU_SOURCE:'IMU 数据源编号无效',CONTROLLER_BUSY:'已有另一个控制页面连接，请先断开它',AUTH_REQUIRED:'无线认证失败',SESSION_MISMATCH:'连接会话已失效',STALE_COMMAND:'设备数据过期，请重新连接',MODE_LOCKED:'当前不在对应控制模式',NOT_READY:'设备尚未准备好',USE_SERVO_CALIBRATION:'方位零位请在方向标定中调整',SERVO_CALIBRATION_RANGE:'舵机标定参数超出范围',SERVO_CALIBRATION_SAVE:'设备保存舵机标定失败',SERVO_TRAVEL_MOVING:'请等待当前步进完成',SERVO_TRAVEL_ENDPOINTS:'请从零位分别移动到两个端点',SERVO_TRAVEL_ACTIVE:'请先结束行程标定',SERVO_TRAVEL_ZERO_LOCKED:'请用快速标定重新记录该轴零位',CALIBRATION_STORAGE:'设备无法保存或恢复 IMU 校准',STOP_OUTPUTS_FIRST:'请先停止全部输出',WORLD_NOT_READY:'世界坐标系尚未建立',CONFIG_MISMATCH:'电调配置已变化，请重试',OLD_EPOCH:'控制状态已变化，请重试'})[reason]||reason;}
+function describeReason(reason){if(reason==='FAULT_REQUIRES_RESTART')return `重新校准被当前故障拒绝；原始 fault：${S.tele?.fault||'未知，请查看原始故障码区域'}`;return ({THRUST_DIRECTION:'推力方向必须为喷气或吸气',TARGET_RANGE:'目标倾角必须在 X/Y 各 -20°～+20°',TARGET_NOT_READY:'请先启动姿态自动控制再设置目标倾角',TORQUE_NOT_ACTIVE:'推力力矩目标尚未就绪',AZIMUTH_LIMIT:'方位指令超出设备有效行程，目标区间为手动刻度 180°～360°',ELEVATION_CENTER_AT_LIMIT:'俯仰中位必须留出双向行程，请远离端点或重新记录三点',ELEVATION_LIMIT:'俯仰指令超出设备报告的有效行程',THROTTLE_NOT_READY:'自动油门尚未就绪',AUTO_THROTTLE_ACTIVE:'自动油门正在接管电机',THROTTLE_CONFIG:'自动油门参数无效',IMU_NOT_FOUND:'目标 IMU 未检测到，已保留原数据源',INVALID_IMU_SOURCE:'IMU 数据源编号无效',CONTROLLER_BUSY:'已有另一个控制页面连接，请先断开它',AUTH_REQUIRED:'无线认证失败',SESSION_MISMATCH:'连接会话已失效',STALE_COMMAND:'设备数据过期，请重新连接',MODE_LOCKED:'当前不在对应控制模式',NOT_READY:'设备尚未准备好',STOP_OUTPUTS_FIRST:'请先停止全部输出',WORLD_NOT_READY:'世界坐标系尚未建立',CONFIG_MISMATCH:'电调配置已变化，请重试',OLD_EPOCH:'控制状态已变化，请重试'})[reason]||reason;}
 
 function acceptPacket(p){
   if(!p||p.v!==VERSION||p.session!==S.session)return;
@@ -42,8 +43,9 @@ function acceptPacket(p){
     S.warningShown=p.warning;
     if(p.calibrating||p.operating_mode!=='ATTITUDE')resetAutoMotor();
     if(p.fault&&p.fault!==S.faultShown){
-      S.faultShown=p.fault;resetAutoMotor();cancelActions();S.heartbeat=false;
-      notice(faultDescription(p),'error');
+      const expectedMountResult=S.operation?.kind==='mount'&&p.fault==='MOUNT_REZERO_REQUIRED';
+      S.faultShown=p.fault;resetAutoMotor();if(!expectedMountResult)cancelActions();S.heartbeat=false;
+      notice(faultDescription(p),expectedMountResult?'warning':'error');
     }
     if(!p.fault)S.faultShown='';
   }
@@ -53,11 +55,12 @@ function acceptPacket(p){
 function feedText(text){new LineDecoder().push(text,acceptPacket,()=>notice('收到损坏的数据帧','error'));}
 const abort=()=>Object.assign(new Error('操作已取消'),{name:'AbortError'});
 function ticket(){return {generation:S.generation,action:S.action,session:S.session};}
-function check(t){if(t&&(t.generation!==S.generation||t.action!==S.action||t.session!==S.session||!S.mode||document.hidden))throw abort();}
+function check(t){if(t&&(t.generation!==S.generation||t.action!==S.action||t.session!==S.session||!S.mode||document.hidden||(t.cgAction!==undefined&&t.cgAction!==cgAction)))throw abort();}
 function cancelActions(){
+  clearCgJog();
   mountError='';
-  mountPose=null;
-  ++S.action;S.operation=null;clearQueuedServo();clearTimeout(motorTimer);clearTimeout(autoMotorTimer);
+  guidedPose=null;
+  ++S.action;S.operation=null;clearTimeout(servoTimer);clearTimeout(motorTimer);clearTimeout(autoMotorTimer);
   for(const [seq,p] of S.pending)if(p.guard){clearTimeout(p.timer);S.pending.delete(seq);p.reject(abort());}
 }
 async function operation(kind,fn){
@@ -75,7 +78,7 @@ function rawWrite(frame,guard){
 function sendCommand(cmd,data={},timeout=1800,guard){
   const seq=++S.seq,session=S.session,boot=S.boot;
   return new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{S.pending.delete(seq);reject(Object.assign(new Error('设备响应超时'),{code:'RESPONSE_TIMEOUT'}));},timeout);
+    const timer=setTimeout(()=>{S.pending.delete(seq);reject(new Error('设备响应超时'));},timeout);
     S.pending.set(seq,{resolve,reject,timer,guard});
     rawWrite(()=>{
       if(!S.pending.has(seq)||S.session!==session)throw abort();
@@ -88,7 +91,7 @@ function sendCommand(cmd,data={},timeout=1800,guard){
     },guard).catch(error=>{clearTimeout(timer);S.pending.delete(seq);reject(error);});
   });
 }
-const immediate=new Set(['hello','heartbeat','keepalive','stop','servo_disable','esc_stop','auto_disable','auto_motor_disable','tilt_throttle_disable','cg_servo_hold','cg_servo_disable','servo_travel_hold']);
+const immediate=new Set(['hello','heartbeat','keepalive','stop','servo_disable','esc_stop','auto_disable','auto_motor_disable','tilt_throttle_disable','cg_servo_hold','cg_servo_disable']);
 function command(cmd,data={},timeout=1800,guard){
   if(immediate.has(cmd))return sendCommand(cmd,data,timeout,guard);
   const t=guard||ticket();
@@ -97,7 +100,7 @@ function command(cmd,data={},timeout=1800,guard){
   });
   S.controlChain=work.catch(()=>{});return work;
 }
-async function run(label,fn){try{await fn();notice(label,'success');}catch(error){if(error.name!=='AbortError')notice(error.message||String(error),responseNoticeType(error));}finally{render();}}
+async function run(label,fn){try{await fn();notice(label,'success');}catch(error){if(error.name!=='AbortError')notice(error.message||String(error),'error');}finally{render();}}
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function waitTelemetry(test=()=>true,timeout=5000,guard){
   const generation=S.generation,end=performance.now()+timeout;
@@ -105,6 +108,8 @@ async function waitTelemetry(test=()=>true,timeout=5000,guard){
   throw new Error('等待设备状态超时');
 }
 function resetSession(){
+  mountPose=null;
+  mountProgress='';
   resetAutoMotor();cancelActions();S.session=makeSession();S.seq=0;S.boot='';S.epoch=S.rev=0;S.tele=null;S.lastRx=0;S.faultShown='';S.warningShown='';
   S.writeChain=Promise.resolve();S.controlChain=Promise.resolve();S.healthPending=false;S.lastKeepalive=0;
 }
@@ -117,7 +122,6 @@ function faultDescription(p){
   if(!p.fault&&p.warning==='HEARTBEAT_TIMEOUT')return `心跳超时告警：本项不停止输出，也不取消控制操作；心跳恢复后自动解除。最近心跳年龄 ${p.heartbeat_age_ms??'—'}ms。`;
   if(p.fault==='HEARTBEAT_TIMEOUT')return '当前主控将心跳超时作为停机故障处理。需要上传2.4.2主控，才能改为仅告警。';
   if(p.fault==='PID_INVALID')return 'PID 输入、参数或控制周期检查未通过，全部输出已停止。可能涉及控制间隔超过50ms、姿态输入非有限或指令范围异常；此总故障码还不能区分具体触发项。';
-  if(p.fault==='CALIBRATION_STORAGE')return '设备无法写入 IMU 校准。';
   if(p.fault==='CALIBRATION_DATA')return `校准未通过（CALIBRATION_DATA）：${detail}。请保持静止，检查主IMU接线后重新建立坐标系；样本足够时还需检查数据波动。`;
   if(p.fault==='IMU_TIMEOUT')return `IMU${p.control.source_id} 无有效新样本，输出已停止。检查 SDA9、SCL10、供电及 ${p.control.source_id===2?'INT GPIO2、AD0 高电平':'INT GPIO8、AD0 接地'}。${detail}`;
   if(p.fault==='IMU_RESTART')return '传感器采集通道重启（IMU_RESTART），输出已停止。请保持竖直静止并重新校准。';
@@ -126,9 +130,6 @@ function faultDescription(p){
   if(p.fault==='THROTTLE_INVALID')return '自动油门计算或控制周期异常，全部输出已停止。';
   if(p.fault==='PREPOSITION_MOVED')return '启动准备期间姿态变化过大或姿态无效，输出已停止；请固定台架后重新准备。';
   if(p.fault==='PREPOSITION_TIMEOUT')return '舵机预定位超时，输出已停止；请检查姿态、舵机及限速。';
-  if(p.fault==='TORQUE_HEARTBEAT')return '推力稳姿接收不到 Studio 心跳，输出已停止。';
-  if(p.fault==='TORQUE_IMU_STALE')return '推力稳姿超过 50 ms 未收到新姿态样本，输出已停止。';
-  if(p.fault==='TORQUE_CONTROL_INVALID')return '推力稳姿计算失败，输出已停止。请核对 IMU 和控制周期。';
   if(p.fault==='PWM_INIT')return '舵机 PWM 输出失败，已停止控制。请检查开发板配置与引脚占用。';
   return `设备故障：${p.fault}`;
 }
@@ -170,7 +171,7 @@ async function connectUsb(){
     S.reader=port.readable.getReader();const reader=S.reader,generation=S.generation;
     (async()=>{try{while(S.mode==='serial'&&generation===S.generation){const {value,done}=await reader.read();if(done||generation!==S.generation)break;decoder.push(value,acceptPacket,()=>notice('USB数据帧校验失败','error'));}}catch(error){if(generation===S.generation)notice(`USB连接中断：${error.message}`,'error');}finally{if(generation===S.generation)void disconnect(false);}})();
     await beginSession();
-  }catch(error){await closeTransport();notice(`USB连接失败：${error.message}`,responseNoticeType(error));}
+  }catch(error){await closeTransport();notice(`USB连接失败：${error.message}`,'error');}
   finally{S.connecting=false;render();}
 }
 async function connectWifi(){
@@ -184,7 +185,7 @@ async function connectWifi(){
     const generation=S.generation;ws.onmessage=event=>{if(generation===S.generation)feedText(String(event.data));};
     ws.onclose=()=>{if(generation===S.generation&&S.mode==='wifi'){notice('Wi-Fi控制连接已断开','error');void disconnect(false);}};
     await beginSession();
-  }catch(error){await closeTransport();notice(`Wi-Fi连接失败：${error.message}`,responseNoticeType(error));}
+  }catch(error){await closeTransport();notice(`Wi-Fi连接失败：${error.message}`,'error');}
   finally{S.connecting=false;render();}
 }
 async function closeTransport(){
@@ -207,7 +208,8 @@ async function stopPart(cmd){
   const generation=S.generation,action=S.action;++S.stopping;render();
   try{
     if(S.mode&&S.boot){const ack=await command(cmd);await waitTelemetry(p=>p.epoch>=ack.epoch&&
-      ((cmd==='stop'||cmd==='auto_disable')?!p.outputs.servo_enabled&&!p.outputs.cg_servo?.enabled&&!p.outputs.esc_armed&&!p.outputs.esc_arming:
+      ((cmd==='stop'||cmd==='auto_disable')?!p.outputs.servo_enabled&&!p.outputs.esc_armed&&!p.outputs.esc_arming&&(cmd!=='stop'||!p.outputs.cg_servo?.enabled):
+       cmd==='cg_servo_disable'?!p.outputs.cg_servo?.enabled:
        (cmd==='esc_stop'||cmd==='auto_motor_disable'||cmd==='tilt_throttle_disable')?!p.outputs.esc_armed&&!p.outputs.esc_arming:!p.outputs.servo_enabled),1500);}
   }finally{--S.stopping;if(generation===S.generation&&action===S.action)S.heartbeat=cmd!=='stop'&&outputsActive();render();}
 }
@@ -221,59 +223,49 @@ async function switchDeviceMode(view){
     const ack=await command('set_mode',{mode:target},3500,t);
     await waitTelemetry(p=>p.epoch>=ack.epoch&&p.operating_mode===target,2000,t);
   });
-  if(target==='ATTITUDE'&&S.tele?.calibrating)notice('正在静止校准，约需3秒。','success');
-  else notice(target==='ATTITUDE'?'已进入姿态模式。':'已进入手动控制。','success');
+  if(target==='ATTITUDE')notice('正在静止校准，约需3秒。','success');else notice('已进入手动控制。','success');
 }
 async function showPage(view){
   S.view=view;$('page-auto').hidden=view!=='auto';$('page-manual').hidden=view!=='manual';$('tab-auto').classList.toggle('active',view==='auto');$('tab-manual').classList.toggle('active',view==='manual');render();
   if(S.mode)await run(view==='auto'?'已切换到自动回正。':'已切换到手动控制。',()=>switchDeviceMode(view));
 }
 
-function servoValues(){return {x:angleToUs($('servo-x').value,0),y:angleToUs(Number($('servo-y').value)+135,1)};}
-const SERVO_SEND_INTERVAL_MS=40;
-let servoTimer=0,servoInFlight=false,lastServoSend=-Infinity;
-let pendingServo=null;
-const canSendServo=()=>S.mode&&!S.stopping&&!document.hidden&&ready()&&
-  S.tele.operating_mode==='MANUAL'&&S.tele.outputs.servo_enabled;
-
-function clearQueuedServo(){
-  clearTimeout(servoTimer);
-  servoTimer=0;
-  pendingServo=null;
-}
-
-function sendQueuedServo(final=false){
-  if(servoInFlight||!pendingServo)return;
-  if(!canSendServo()){clearQueuedServo();return;}
-  const wait=lastServoSend+SERVO_SEND_INTERVAL_MS-performance.now();
-  if(!final&&wait>0){
-    if(!servoTimer)servoTimer=setTimeout(()=>{
-      servoTimer=0;
-      sendQueuedServo();
-    },wait);
-    return;
+function servoValues(){
+  const values={x:angleToUs($('servo-x').value,0),y:angleToUs($('servo-y').value,1)};
+  for(const [axis,key] of [[0,'x'],[1,'y']]){
+    const limits=S.tele?.outputs?.[axis===0?'azimuth_limits_deg':'elevation_limits_deg'];
+    const angle=servoUsToAngle(values[key],axis);
+    if(limits&&(angle<limits[0]-.1||angle>limits[1]+.1))throw new Error('舵机指令超出设备报告的有效行程');
   }
-  const target=pendingServo;
-  clearQueuedServo();
-  servoInFlight=true;
-  lastServoSend=performance.now();
-  void command('servo',target,1800,ticket()).catch(error=>{
-    if(error.name!=='AbortError')notice(error.message||String(error),responseNoticeType(error));
-  }).finally(()=>{
-    servoInFlight=false;
-    sendQueuedServo();
-  });
+  return values;
 }
-
-function queueServo(){
-  if(!canSendServo())return;
-  pendingServo=servoValues();
-  sendQueuedServo();
-}
-
-export function flushServo(){sendQueuedServo(true);}
-async function enableServos(){return operation('servo',async t=>{S.heartbeat=true;await command('heartbeat',{},1800,t);check(t);const ack=await command('servo_enable',{},1800,t);await waitTelemetry(p=>p.epoch>=ack.epoch&&p.outputs.servo_enabled,2000,t);});}
+async function sendServo(){if(!S.tele?.outputs.servo_enabled)return;await command('servo',{epoch:S.epoch,...servoValues()});}
+let servoTimer=0;
+function queueServo(){clearTimeout(servoTimer);servoTimer=setTimeout(()=>run('舵机角度已更新。',sendServo),80);}
+async function enableServos(){return operation('servo',async t=>{S.heartbeat=true;await command('heartbeat',{},1800,t);check(t);const ack=await command('servo_enable',{},1800,t);await waitTelemetry(p=>p.epoch>=ack.epoch&&p.outputs.servo_enabled,2000,t);$('servo-x').value=180;$('servo-y').value=135;updateLabels();});}
 async function disableServos(){await stopPart('servo_disable');}
+
+// GPIO7 是位置舵机：按住续期、松开保持；400 ms 固件超时仍独立生效。
+let cgTimer=null,cgAction=0;
+function clearCgJog(){++cgAction;if(cgTimer!==null)clearInterval(cgTimer);cgTimer=null;}
+export async function enableCgServo(){return operation('cg-servo',async t=>{
+  if(!ready()||S.tele.outputs.esc_armed||S.tele.outputs.esc_arming)throw new Error('请先停止电机，等待设备就绪');
+  S.heartbeat=true;await command('heartbeat',{},1800,t);
+  const ack=await command('cg_servo_enable',{},1800,t);
+  await waitTelemetry(p=>p.epoch>=ack.epoch&&p.outputs.cg_servo?.enabled,2000,t);
+});}
+export async function startCgJog(direction){
+  clearCgJog();
+  if(!ready()||!S.tele.outputs.cg_servo?.enabled||S.tele.outputs.esc_armed||S.tele.outputs.esc_arming)throw new Error('请先启用配重舵机并停止电机');
+  if(direction!==1&&direction!==-1)throw new Error('配重调节方向无效');
+  const t={...ticket(),cgAction};let pending=false;
+  const send=async()=>{if(pending)return;pending=true;try{check(t);await command('cg_servo_jog',{direction},800,t);}finally{pending=false;}};
+  // 先登记定时器，松开发生在首条 ACK 之前也能取消后续续期。
+  cgTimer=setInterval(()=>{void send().catch(e=>{if(t.cgAction!==cgAction)return;clearCgJog();void command('cg_servo_hold').catch(()=>{});if(e.name!=='AbortError')notice(e.message,'error');});},120);
+  try{await send();}catch(e){if(t.cgAction===cgAction)clearCgJog();throw e;}
+}
+export async function holdCgServo(){clearCgJog();if(S.mode&&S.boot){const ack=await command('cg_servo_hold');await waitTelemetry(p=>p.epoch>=ack.epoch&&p.outputs.cg_servo?.direction===0,1500);}}
+export async function disableCgServo(){clearCgJog();await stopPart('cg_servo_disable');}
 
 const motorUs=()=>Math.round(1500+Number($('motor-speed').value)*2);
 async function startMotor(){return operation('motor',async t=>{
@@ -315,53 +307,71 @@ async function startAutomatic(){return operation('auto',async t=>{
     throw error;
   }
 });}
-async function sendAttitudeTarget(x,y,t){
-  if(![x,y].every(n=>Number.isFinite(n)&&Math.abs(n)<=20))throw Error('目标倾角须在 −20°～+20° 内');
-  const ack=await command('attitude_target',{x_deg:x,y_deg:y},1800,t);
-  await waitTelemetry(p=>{
-    const target=p.control?.thrust_torque?.target_deg;
-    return p.epoch>=ack.epoch&&target?.length===2&&Math.abs(target[0]-x)<0.001&&Math.abs(target[1]-y)<0.001;
-  },2000,t);
+export async function setAttitudeTarget(xDeg,yDeg){
+  const x=Number(xDeg),y=Number(yDeg);
+  if(!Number.isFinite(x)||!Number.isFinite(y)||Math.abs(x)>20||Math.abs(y)>20)
+    throw new Error('目标倾角必须在 X/Y 各 -20°～+20°');
+  if(!ready()||S.tele?.operating_mode!=='ATTITUDE'||!S.tele?.control?.tilt_target_active)
+    throw new Error('请先启动姿态自动控制并等待设备就绪');
+  return operation('target',async t=>{
+    const ack=await command('attitude_target',{x_deg:x,y_deg:y},1800,t);
+    await waitTelemetry(p=>{
+      const target=p.control?.tilt_target_deg;
+      return p.epoch>=ack.epoch&&Array.isArray(target)&&Math.abs(target[0]-x)<.01&&Math.abs(target[1]-y)<.01;
+    },2000,t);
+  });
 }
-export async function setAttitudeTarget(x,y){
-  return operation('torque-target',t=>sendAttitudeTarget(x,y,t));
-}
-export async function startThrustTorque(config,x,y){
-  return operation('torque',async t=>{
-    if(!fresh()||!S.tele?.control?.thrust_torque)throw Error('当前设备未回传推力力矩控制能力');
-    if(outputsActive())throw Error('请先停止舵机和电机');
-    const {feedforward,...tuning}=config;
-    if(!Object.values(tuning).every(Number.isFinite)||!Array.isArray(feedforward)||feedforward.length!==6||
-      !feedforward.every(n=>Number.isFinite(n)&&Math.abs(n)<=config.full_torque_nm)||!(config.full_torque_nm>0&&config.full_torque_nm<=1000&&
-      config.base_pct>0&&config.base_pct<=config.max_pct&&config.max_pct<=100&&config.kp_x>0&&config.kp_y>0))
-      throw Error('请填写有效的力矩标定、PID 增益与油门范围');
-    S.heartbeat=true;
-    try{
-      await command('heartbeat',{},1800,t);check(t);
-      await command('torque_config',config,1800,t);check(t);
-      await sendAttitudeTarget(x,y,t);check(t);
-      await command('auto_motor_enable',{},1800,t);check(t);
-      validateEscConfig(ESC);
-      await command('esc_config',ESC,1800,t);check(t);
-      const arm=await command('esc_arm',{config_rev:S.rev,thrust_torque:true},1800,t);
-      await waitTelemetry(p=>{if(p.fault)throw Error(faultDescription(p));return p.epoch>=arm.epoch&&p.outputs.esc_armed&&
-        p.control?.thrust_torque?.prepared;},23000,t);check(t);
-      const enable=await command('auto_enable',{thrust_torque:true},1800,t);
-      await waitTelemetry(p=>p.epoch>=enable.epoch&&p.control?.thrust_torque?.active,2000,t);
-    }catch(error){
-      if(t.generation===S.generation&&t.action===S.action)await command('auto_disable').catch(()=>{});
-      S.heartbeat=outputsActive();
-      throw error;
-    }
+export async function setThrustDirection(mode){
+  if(!['EXHAUST','INTAKE'].includes(mode))throw new Error('推力方向必须为喷气或吸气');
+  if(!fresh())throw new Error('设备数据未就绪');
+  if(outputsActive()||S.tele?.calibrating)throw new Error('切换推力方向前请先停止全部输出');
+  return operation('thrust-direction',async t=>{
+    const ack=await command('thrust_direction',{mode},1800,t);
+    await waitTelemetry(p=>p.config_rev>=ack.config_rev&&p.control?.thrust_direction===mode,2000,t);
   });
 }
 async function recalibrate(){resetAutoMotor();cancelActions();S.heartbeat=false;return operation('calibrate',t=>command('calibrate',{},3500,t));}
 let mountPose=null;
+async function captureLegacyMount(leaned){
+  if(S.tele?.control?.mount_method!=='TWO_POSE')throw Error('当前固件不支持两姿态安装标定，请更新支持该功能的主控固件');
+  if(S.tele.operating_mode!=='ATTITUDE'||S.tele.calibrating)throw Error('请切换到姿态模式并等待静止校准结束');
+  if(outputsActive())throw Error('请先停止舵机和电机');
+  await operation('mount',async t=>{
+    const source=S.tele?.control?.source_id;
+    if(leaned&&(!mountPose||mountPose.source!==source||mountPose.session!==S.session))throw Error('请先采集当前 IMU 的竖直姿态');
+    const rows=[],end=performance.now()+2200;let previous=-1;
+    setMountProgress('正在采集，请保持静止…');
+    while(performance.now()<end){
+      check(t);const p=S.tele,s=p?.control_imu;
+      if(!fresh()||p.control.source_id!==source||outputsActive())throw Error('连接、数据源或输出状态已变化，请重新采集');
+      if(s?.valid&&p.t_us-s.sample_t_us<50000&&s.sample_t_us!==previous){
+        previous=s.sample_t_us;rows.push([...s.a,...s.g]);
+      }
+      await delay(50);
+    }
+    if(rows.length<15||rows.some(r=>r.length!==6||r.some(v=>!Number.isFinite(v))))throw Error('有效采样不足，请检查 IMU 数据');
+    const mean=Array.from({length:6},(_,k)=>rows.reduce((sum,r)=>sum+r[k],0)/rows.length);
+    const variance=mean.map((m,k)=>rows.reduce((sum,r)=>sum+(r[k]-m)**2,0)/rows.length);
+    const norm=Math.hypot(...mean.slice(0,3));
+    if(norm<.85||norm>1.15||variance.some((v,k)=>v>(k<3?.0025:4))||mean.slice(3).some(v=>Math.abs(v)>=15))throw Error('采样期间不够静止，请保持姿态后重试');
+    const a=mean.slice(0,3);
+    if(!leaned){mountPose={source,session:S.session,a};setMountProgress('竖直姿态已采集。朝 Type-C／轴承侧倾斜 10～25°，保持静止，点击步骤②。');}
+    else {
+      const cs=a.reduce((sum,v,k)=>sum+v*mountPose.a[k],0)/(Math.hypot(...a)*Math.hypot(...mountPose.a));
+      const angle=Math.acos(Math.max(-1,Math.min(1,cs)))*180/Math.PI;
+      if(angle<8||angle>30)throw Error('两姿态夹角需为 8～30°，请调整后重试步骤②');
+      const ack=await command('mount_config',{source_id:source,upright:mountPose.a,leaned:a},3500,t);
+      await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control.mount_reference_ready===true,2500,t);
+      mountPose=null;setMountProgress('安装方向和默认主 IMU 已保存。恢复箭体竖直，点击“竖直静止校准”；不会自动启动输出。');
+    }
+  }).catch(error=>{setMountProgress(error.name==='AbortError'?'采集已取消，请重新开始。':error.message);throw error;});
+}
+let guidedPose=null;
 let mountError='';
-const mountAvailable=()=>fresh()&&S.tele.control?.mount_method==='GUIDED_TILT'&&
+const mountAvailable=()=>fresh()&&S.tele.control?.mount_method==='GUIDED_TILT_4'&&
   S.tele.operating_mode==='ATTITUDE'&&!S.tele.calibrating&&!outputsActive();
 function activeMountPose(){
-  return mountPose&&mountAvailable()&&mountPose.source===S.tele.control.source_id&&mountPose.epoch===S.epoch?mountPose:null;
+  return guidedPose&&mountAvailable()&&guidedPose.source===S.tele.control.source_id&&guidedPose.epoch===S.epoch?guidedPose:null;
 }
 const mountVector=value=>Array.isArray(value)&&value.length===3&&value.every(Number.isFinite);
 function mountSample(p){
@@ -373,6 +383,16 @@ function mountAngle(a,b){
   if(norms<.5)return null;
   const cosine=a.reduce((sum,v,i)=>sum+v*b[i],0)/norms;
   return Math.acos(Math.max(-1,Math.min(1,cosine)))*180/Math.PI;
+}
+// 把每个方向的重力投影换算为同一个机体 +X，方便逐步检查采样方向。
+function mountAxis(upright,leaned,direction){
+  const norm=Math.hypot(...upright);
+  const z=upright.map(v=>v/norm);
+  const projection=leaned.reduce((sum,v,i)=>sum+v*z[i],0);
+  const [x,y,h]=leaned.map((v,i)=>(direction%2?1:-1)*(v-projection*z[i]));
+  const axis=direction<2?[x,y,h]:[y*z[2]-h*z[1],h*z[0]-x*z[2],x*z[1]-y*z[0]];
+  const length=Math.hypot(...axis);
+  return axis.map(v=>v/length);
 }
 async function sampleMountPose(t,source,epoch){
   const rows=[],end=performance.now()+2200;
@@ -401,35 +421,48 @@ async function sampleMountPose(t,source,epoch){
 }
 export function resetMount(){
   mountError='';
-  mountPose=null;
+  guidedPose=null;
   render();
 }
+export async function restoreCalibration(){
+  await operation('restore-calibration',async t=>{
+    const ack=await command('restore_calibration',{},3500,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control?.gravity_reference==='DEFAULT',2500,t);
+    resetMount();
+  });
+}
 async function captureMount(step,direction){
+  if(typeof step==='boolean')return captureLegacyMount(step);
   if(!mountAvailable())throw Error('需连接支持安装方向标定的主控，切换到姿态模式并停止全部输出');
   mountError='';
   await operation('mount-'+step,async t=>{
     const {source_id:source}=S.tele.control,epoch=S.epoch;
     if(step==='upright'){
-      mountPose=null;
-      mountPose={source,epoch,...await sampleMountPose(t,source,epoch)};
+      guidedPose=null;
+      guidedPose={source,epoch,...await sampleMountPose(t,source,epoch),leaned:[],axes:[]};
       return;
     }
     const pose=activeMountPose();
     if(!pose)throw Error('请先采集当前 IMU 的竖直姿态');
     if(step==='leaned'){
-      if(!Number.isInteger(direction)||direction<0||direction>3)throw Error('请选择倾斜方向');
+      if(direction!==pose.leaned.length||direction>=4)throw Error('请按当前提示采集倾斜方向');
       const {a}=await sampleMountPose(t,source,epoch);
       const angle=mountAngle(pose.a,a);
       if(angle===null||angle<8||angle>30)throw Error('倾斜角需为 8～30°，请调整后重试');
-      pose.leaned=a;
-      pose.direction=direction;
+      const axis=mountAxis(pose.a,a,direction);
+      if(pose.axes.some(previous=>mountAngle(previous,axis)>20))
+        throw Error('这次倾斜与已采集方向不一致，请按图示方向重试');
+      pose.leaned.push(a);
+      pose.axes.push(axis);
       return;
     }
-    if(step!=='save'||!pose.leaned)throw Error('请先采集倾斜姿态');
-    const s=mountSample(S.tele),angle=s&&mountAngle(pose.a,s.a);
-    if(angle==null||angle>3)throw Error('请先让箭体回到竖直并保持静止');
-    const ack=await command('mount_config',{source_id:source,direction:pose.direction,upright:pose.a,leaned:pose.leaned,bias:pose.bias},3500,t);
-    mountPose=null;
+    if(step!=='save'||pose.leaned.length!==4)throw Error('请先完成四个方向的采集');
+    const returned=await sampleMountPose(t,source,epoch);
+    const angle=mountAngle(pose.a,returned.a);
+    if(angle==null||angle>3||returned.bias.some((v,i)=>Math.abs(v-pose.bias[i])>5))
+      throw Error('请先让箭体回到竖直并保持静止');
+    const ack=await command('mount_config',{source_id:source,upright:pose.a,leaned:pose.leaned,bias:pose.bias},3500,t);
+    guidedPose=null;
     await waitTelemetry(p=>p.epoch>=ack.epoch&&p.config_rev>=ack.config_rev&&p.control.source_id===source&&
       p.control.mount_reference_ready===true,2500,t);
   }).catch(error=>{
@@ -438,6 +471,8 @@ async function captureMount(step,direction){
   });
 }
 async function switchImuSource(source){
+  mountPose=null;
+  mountProgress='数据源已切换，请为当前 IMU 重新采集竖直姿态。';
   if(!S.mode||!fresh())throw new Error('请先连接主控');
   await stopAll();
   await operation('source',async t=>{
@@ -484,6 +519,7 @@ async function sendAutoMotor(t=ticket()){
 }
 function queueAutoMotor(){clearTimeout(autoMotorTimer);const t=ticket();if(S.tele?.outputs.esc_armed)autoMotorTimer=setTimeout(()=>run('风扇速度已更新。',()=>sendAutoMotor(t)),100);}
 
+function updateLabels(){}
 function renderImu2(packet,isFresh){
   const view=imu2Display(packet?.imu2,packet?.t_us,isFresh);
   $('imu2-status').textContent=view.status;$('imu2-status').classList.toggle('live',view.live);
@@ -510,8 +546,7 @@ const pidInputs={'kp-x':'kp_x','ki-x':'ki_x','kd-x':'kd_x','kp-y':'kp_y','ki-y':
 function formatVector(values,digits){return Array.isArray(values)&&values.length===3?values.map(v=>Number.isFinite(v)?v.toFixed(digits):'—').join(' / '):'— / — / —';}
 function settingsFromPacket(p){const c=p?.control,pid=c?.pid;if(!pid?.x||!pid?.y)return null;return {kp_x:pid.x.kp,ki_x:pid.x.ki,kd_x:pid.x.kd,kp_y:pid.y.kp,ki_y:pid.y.ki,kd_y:pid.y.kd,max_tilt_deg:pid.output_limit_deg,azimuth_zero_deg:c.azimuth_zero_deg,sign_x:c.sign_x,sign_y:c.sign_y,trim_x_deg:pid.trim_x_deg,trim_y_deg:pid.trim_y_deg};}
 async function applyPid(){
-  const settings=validatePidSettings(Object.fromEntries(Object.entries(pidInputs).map(([id,key])=>[key,
-    key==='azimuth_zero_deg'&&S.tele?.control?.servo_calibration ? S.tele.control.azimuth_zero_deg : Number($(id).value)])));
+  const settings=validatePidSettings(Object.fromEntries(Object.entries(pidInputs).map(([id,key])=>[key,Number($(id).value)])));
   if(S.tele?.control?.model_enabled===false && Number.isFinite(S.tele.control?.pid?.trim_x_deg)){
     settings.trim_x_deg=Number($('trim-x').value);
     settings.trim_y_deg=Number($('trim-y').value);
@@ -572,22 +607,24 @@ function drawTrend(isFresh){
   $('chart-state').textContent=!S.trend.length?'等待真实设备数据':!isFresh?'连接中断 · 保留已接收曲线':history==='PREDICTED'?`${name} · 历史角速度估算（非新测量）`:history==='HELD'?`${name} · 保持历史估计，等待新样本`:`${name} · 倾斜角 °`;
 }
 
+let mountProgress='';
+function setMountProgress(value){mountProgress=value;render();}
 function render(){
   const pose=activeMountPose(),sample=pose&&mountSample(S.tele);
   window.dispatchEvent(new CustomEvent('tvc-native-state',{detail:{
     mode:S.mode,connecting:S.connecting,tele:S.tele,lastRx:S.lastRx,operation:S.operation?.kind||'',stopping:S.stopping,
     heartbeat:S.heartbeat,autoFanWanted:S.autoFanWanted,autoThrottleWanted:S.autoThrottleWanted,
-    mountBaseline:!!pose,mountTilted:!!pose?.leaned,mountError,mountAngle:sample?mountAngle(pose.a,sample.a):null,
+    mountProgress,mountBaseline:!!pose||!!mountPose&&mountPose.source===S.tele?.control?.source_id&&mountPose.session===S.session,mountCount:pose?.leaned.length??0,mountError,mountAngle:sample?mountAngle(pose.a,sample.a):null,
   }}));
 }
 let nativeTimer=null;
 function nativeTick(){
   if(S.mode&&S.boot&&!document.hidden&&fresh()){
     const generation=S.generation;
-    if(S.heartbeat)command('heartbeat',{},800).catch(error=>{if(generation===S.generation)notice(`心跳回复异常：${error.message}`,responseNoticeType(error));});
+    if(S.heartbeat)command('heartbeat',{},800).catch(error=>{if(generation===S.generation)notice(`心跳回复异常：${error.message}`,'error');});
     else if(!S.healthPending&&performance.now()-S.lastKeepalive>=1000){
       S.healthPending=true;S.lastKeepalive=performance.now();
-      command('keepalive').catch(error=>{if(generation===S.generation)notice(error.message,responseNoticeType(error));}).finally(()=>{if(generation===S.generation)S.healthPending=false;});
+      command('keepalive').catch(error=>{if(generation===S.generation)notice(error.message,'error');}).finally(()=>{if(generation===S.generation)S.healthPending=false;});
     }
   }
   if(S.mode&&(S.heartbeat||S.operation)&&!fresh()){resetAutoMotor();cancelActions();S.heartbeat=false;void command('stop').catch(()=>{});notice('设备数据中断，已发送全部停止。','error');}
@@ -598,120 +635,5 @@ function nativePageHide(){resetAutoMotor();cancelActions();S.heartbeat=false;if(
 export function activate(){if(nativeTimer!==null)return;nativeTimer=setInterval(nativeTick,200);document.addEventListener('visibilitychange',nativeVisibility);window.addEventListener('pagehide',nativePageHide);render();}
 export async function deactivate(){if(nativeTimer!==null){clearInterval(nativeTimer);nativeTimer=null;}document.removeEventListener('visibilitychange',nativeVisibility);window.removeEventListener('pagehide',nativePageHide);if(S.mode)await disconnect(true);}
 export async function setView(view){S.view=view;if(S.mode)await switchDeviceMode(view);render();}
-export async function saveServoCalibration(settings){
-  await operation('servo-calibration',async t=>{
-    if(!fresh()||!S.tele.control?.servo_calibration)throw Error('需要连接支持方向标定的固件');
-    if(outputsActive()||S.tele.calibrating)throw Error('请先停止舵机和电机，并等待静止校准结束');
-    const ack=await command('servo_calibrate',settings,2500,t);
-    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.config_rev>=ack.config_rev&&
-      Object.entries(settings).every(([key,value])=>key==='azimuth_deg'?Math.abs(p.control?.servo_calibration?.[key]-value)<0.051:p.control?.servo_calibration?.[key]===value),2500,t);
-  });
-}
-export async function jogServoTravel(axis,direction){
-  await operation('servo-travel-jog',async t=>{
-    const travel=S.tele?.control?.servo_travel;
-    if(!ready()||typeof travel?.jogging!=='boolean')throw Error('当前飞控无法连续调节轴程');
-    try{
-      if(travel.axis!==axis){
-        if(travel.axis>=0||outputsActive())throw Error('请先停止全部输出');
-        S.heartbeat=true;
-        await command('heartbeat',{},1800,t);
-        await command('servo_travel_start',{axis,explicit_endpoints:true},1800,t);
-      }
-      while(ready()){
-        const sent=performance.now();
-        // 只续期按住状态，飞控独立推进 PWM，无需等待舵机遥测。
-        await command('servo_travel_jog',{axis,direction},230,t);
-        await delay(Math.max(0,80-(performance.now()-sent)));
-      }
-    }finally{
-      if(S.operation?.t===t)await command('servo_travel_hold',{},500).catch(()=>{});
-    }
-  });
-}
-export async function releaseServoTravel(){
-  if(S.operation?.kind!=='servo-travel-jog')return;
-  cancelActions();
-  ++S.stopping;render();
-  try{
-    const ack=await command('servo_travel_hold',{},500);
-    await waitTelemetry(p=>p.seq>ack.seq&&p.control?.servo_travel?.jogging===false,1000);
-  }finally{--S.stopping;S.heartbeat=outputsActive();render();}
-}
-export async function updateServoTravel(axis,action){
-  await operation('servo-travel',async t=>{
-    const travel=S.tele?.control?.servo_travel;
-    if(!fresh()||!travel||travel.axis!==axis)throw Error('当前轴的标定已结束，请重新开始');
-    const capture=action==='min'||action==='max';
-    const cmd=capture?'capture':action;
-    const fields=capture?{endpoint:action}:{};
-    const ack=await command('servo_travel_'+cmd,fields,2500,t);
-    await waitTelemetry(p=>{
-      const next=p.control?.servo_travel;
-      if(!next||p.epoch<ack.epoch)return false;
-      if(action==='save')return next.axis===-1&&!p.outputs.servo_enabled&&p.config_rev>=ack.config_rev&&
-        [travel.min_us,travel.zero_us,travel.max_us].every((value,i)=>next.saved_us?.[travel.axis]?.[i]===value);
-      if(next.axis!==axis||next.jogging||next.current_us!==next.target_us)return false;
-      if(capture)return (action==='min'?next.min_us:next.max_us)===next.current_us;
-      return action!=='zero'||next.zero_us===next.current_us;
-    },2500,t);
-    if(action==='save')S.heartbeat=false;
-  });
-}
-export async function centerServo(){
-  if(!fresh()||!S.tele.outputs.servo_enabled)throw Error('请先启用舵机');
-  clearQueuedServo();
-  const zero=S.tele.control?.azimuth_zero_deg??180;
-  await command('servo',{x:angleToUs(zero,0),y:angleToUs(135,1)});
-}
-export async function restoreCalibration(){
-  await operation('restore-calibration',async t=>{
-    if(!fresh()||!S.tele.control?.gravity_reference)throw Error('当前固件不支持恢复默认校准');
-    const ack=await command('restore_calibration',{},3500,t);
-    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control?.gravity_reference==='DEFAULT',2500,t);
-  });
-}
-export async function enableCgServo(){
-  await operation('cg-enable',async t=>{
-    const p=S.tele;
-    const cg=p?.outputs?.cg_servo;
-    if(!fresh()||cg?.max_us!==2000)throw Error('请更新至支持 500～2000 μs 限位的固件');
-    if(p.outputs.esc_armed||p.outputs.esc_arming)throw Error('请先停止电机');
-    if(p.fault||p.calibrating||!p.control_imu.valid)throw Error('设备尚未准备好');
-    S.heartbeat=true;
-    const ack=await command('cg_servo_enable',{},1800,t);
-    await waitTelemetry(p=>p.seq>ack.seq&&p.outputs.cg_servo?.enabled,1500,t);
-  });
-}
-export async function jogCgServo(direction){
-  await operation('cg-jog',async t=>{
-    const p=S.tele;
-    if(!fresh()||!p.outputs.cg_servo?.enabled)throw Error('请先启用重心舵机');
-    if(p.outputs.cg_servo.max_us!==2000)throw Error('请更新至支持 500～2000 μs 限位的固件');
-    if(p.outputs.esc_armed||p.outputs.esc_arming)throw Error('请先停止电机');
-    while(true){
-      const cg=S.tele?.outputs.cg_servo;
-      if(!fresh()||!cg?.enabled)return;
-      if(direction>0?cg.command_us>=cg.max_us:cg.command_us<=500)return;
-      const sent=performance.now();
-      await command('cg_servo_jog',{direction},350,t);
-      await delay(Math.max(0,120-(performance.now()-sent)));
-      check(t);
-    }
-  });
-}
-export async function releaseCgServo(){
-  if(S.operation?.kind==='cg-jog')await stopCgServo();
-}
-export async function stopCgServo(disable=false){
-  if(S.operation?.kind==='cg-jog')cancelActions();
-  ++S.stopping;render();
-  try{
-    const ack=await command(disable?'cg_servo_disable':'cg_servo_hold');
-    await waitTelemetry(p=>{
-      const cg=p.outputs.cg_servo;
-      return p.seq>ack.seq&&cg&&(disable?!cg.enabled:cg.direction===0);
-    },1500);
-  }finally{--S.stopping;S.heartbeat=outputsActive();render();}
-}
+export async function centerServo(){const x=$('servo-x'),y=$('servo-y');if(x)x.value='180';if(y)y.value='135';await sendServo();}
 export {captureMount,run,connectUsb,connectWifi,disconnect,stopAll,stopAutomatic,recalibrate,switchImuSource,enableServos,disableServos,queueServo,startMotor,stopMotor,queueMotor,toggleTiltThrottle,startAutomatic,toggleAutoMotor,startAutoMotor,queueAutoMotor,applyPid};

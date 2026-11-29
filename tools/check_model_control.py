@@ -1,5 +1,5 @@
-"""检查模型配置、C++ 预定位、原生仿真和调参载入的一致性。"""
-import copy,ctypes as ct,json,queue,sys,tempfile,threading
+"""检查模型配置、原生仿真和调参载入的一致性。"""
+import copy,json,queue,sys,tempfile,threading
 from pathlib import Path
 from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1]
@@ -24,12 +24,8 @@ def main():
     except ValueError:pass
     else:raise AssertionError('zero thrust must not produce a usable model')
     build=build_project(ROOT/'firmware/TVC_Electronics',persist=False)['build']
-    lib=load_native(build['dll'],cfg);pwm=(ct.c_double*2)()
-    lib.sim_preposition.argtypes=[ct.c_double,ct.c_double,ct.c_double,ct.POINTER(ct.c_double)]
-    assert lib.sim_preposition(cfg.initial_x_deg,cfg.initial_y_deg,cfg.initial_azimuth_deg,pwm)==0
     summary,history=run_experiment(cfg.model_dump(),build,'model-check',queue.Queue(),queue.Queue(),record=False)
     assert summary['status'] in ('completed','failed'),summary['message']
-    assert summary['preparation']['target_pwm']==list(pwm)
     assert summary['model_compensation']==model and history
     example=build_project(ROOT/'controllers/example',persist=False)['build']
     try:load_native(example['dll'],cfg)

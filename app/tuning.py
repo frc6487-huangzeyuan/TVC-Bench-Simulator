@@ -50,8 +50,6 @@ class TuningRequest(BaseModel):
 
     @model_validator(mode='after')
     def check_bounds(self):
-        if self.experiment.control_law=='torque':
-            raise ValueError('自动调参目前支持角度 PID 和模型换算。推力力矩增益可在实验台设置。')
         if self.optimize_limit:
             if self.algorithm!='de':raise ValueError('最大修正角搜索仅支持差分进化。')
             lo,hi=self.limit_bounds
@@ -210,6 +208,33 @@ def scenarios(request,validation=False,selection=False):
     return cases
 
 
+def _sil_episode_child(cfg,build,disturbance,capture,pipe):
+    try:
+        summary,history=run_experiment(cfg,build,'training',queue.Queue(),queue.Queue(),record=False,
+                                       scheduled_disturbances=disturbance,capture_pose=capture)
+        pipe.send((summary,history))
+    except BaseException as exc:
+        pipe.send((None,str(exc)))
+    finally:
+        pipe.close()
+
+def _sil_episode(cfg,build,disturbance,capture,event,outbox):
+    # 原固件的静态变量与任务仅能在进程中上电一次；每个工况独立启动。
+    context=mp.get_context('spawn');parent,child=context.Pipe(False)
+    process=context.Process(target=_sil_episode_child,args=(cfg,build,disturbance,capture,child))
+    process.start();child.close()
+    try:
+        while not parent.poll(.2):
+            if event.is_set():raise Stopped()
+            if not process.is_alive():raise RuntimeError(f'飞控仿真进程异常退出（{process.exitcode}）')
+            outbox.put({'heartbeat':True})
+        summary,history=parent.recv()
+        if summary is None:raise RuntimeError(history)
+        return summary,history
+    finally:
+        if process.is_alive():process.terminate()
+        process.join();parent.close()
+
 def evaluate(request,build,gains,event,outbox,validation=False,selection=False,progress=None):
     metrics=[];curves=[]
     duration=max(request.episode_s,request.experiment.duration_s) if validation or selection else request.episode_s
@@ -221,8 +246,11 @@ def evaluate(request,build,gains,event,outbox,validation=False,selection=False,p
                  'initial_azimuth_deg':case['initial_azimuth_deg'],'initial_elevation_deg':case['initial_elevation_deg'],'seed':case['seed']}
         disturbance=[{'start_s':case['disturbance_start_s'],'duration_s':case['disturbance_duration_s'],
                       'x_nm':case['disturbance_x_nm'],'y_nm':case['disturbance_y_nm']}]
-        summary,history=run_experiment(cfg,build,'training',Heartbeat(outbox),StopCommands(event),record=False,
-                                       scheduled_disturbances=disturbance,capture_pose=validation)
+        if build.get('adapter')=='tvc-sil':
+            summary,history=_sil_episode(cfg,build,disturbance,validation,event,outbox)
+        else:
+            summary,history=run_experiment(cfg,build,'training',Heartbeat(outbox),StopCommands(event),record=False,
+                                           scheduled_disturbances=disturbance,capture_pose=validation)
         metric=episode_metrics(summary,history,duration)
         metrics.append(metric|case|{'status':summary['status'],'duration_s':summary['duration_s']})
         if validation:
@@ -432,11 +460,14 @@ class TuningManager:
     def __init__(self):
         self.lock=threading.RLock();self.context=mp.get_context('spawn');self.process=None;self.outbox=None;self.event=None
         self.latest={'status':'ready','history':[]};self.last_update=time.monotonic()
-        saved=sorted((ROOT/'tuning').glob('*/result.json'),reverse=True)
-        if saved:
-            self.latest=json.loads(saved[0].read_text(encoding='utf-8'))
-            if self.latest['status'] in ACTIVE:
-                self.latest|={'status':'error','message':'上次训练被中断，请重新开始。','recommended':False}
+        # 按结果文件写入时间选最近一次训练：目录名不一定是时间戳（外部脚本产物如
+        # geometric-search-* 会按字典序永久排在 2xxxxxxx-* 之前，把旧记录当成最新）。
+        saved=sorted((ROOT/'tuning').glob('*/result.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+        for path in saved:
+            try:self.latest=json.loads(path.read_text(encoding='utf-8'));break
+            except (OSError,ValueError):continue
+        if self.latest.get('status') in ACTIVE:
+            self.latest|={'status':'error','message':'上次训练被中断，请重新开始。','recommended':False}
     @synchronized
     def start(self,request,build):
         if self.poll()['status'] in ACTIVE:raise ValueError('请先停止当前训练。')
@@ -444,7 +475,7 @@ class TuningManager:
         training_id=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:5]
         self.outbox=self.context.Queue();self.event=self.context.Event();self.last_update=time.monotonic()
         self.latest={'id':training_id,'status':'starting','history':[],'message':'启动仿真训练进程'}
-        self.process=self.context.Process(target=train,args=(request.model_dump(),build,training_id,self.outbox,self.event),daemon=True)
+        self.process=self.context.Process(target=train,args=(request.model_dump(),build,training_id,self.outbox,self.event),daemon=False)
         self.process.start();return self.latest
     @synchronized
     def poll(self):
@@ -452,6 +483,7 @@ class TuningManager:
             while True:
                 try:packet=self.outbox.get_nowait()
                 except queue.Empty:break
+                except (ValueError,OSError):self.outbox=None;break
                 self.last_update=time.monotonic()
                 if 'heartbeat' not in packet:self.latest=packet
         if self.process and self.latest['status'] in ACTIVE:
@@ -483,11 +515,16 @@ class TuningManager:
         self.latest=record
         return self.latest
     def dispose(self):
-        if self.process:
-            if self.process.is_alive():
-                self.event.set();self.process.join(3)
-                if self.process.is_alive():self.process.terminate();self.process.join(2)
-            else:self.process.join()
-        if self.outbox is not None:self.outbox.close();self.outbox.cancel_join_thread()
+        # 关闭后必须清空引用：残留的已关闭队列会让下一次 poll() 抛 ValueError。
+        process,outbox,event=self.process,self.outbox,self.event
+        self.process=None;self.outbox=None;self.event=None
+        if process:
+            if process.is_alive():
+                if event is not None:event.set()
+                process.join(3)
+                if process.is_alive():process.terminate();process.join(2)
+            else:process.join()
+        if outbox is not None:
+            outbox.close();outbox.cancel_join_thread()
     @synchronized
     def close(self):self.dispose()

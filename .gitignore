@@ -26,3 +26,14 @@ real_runs/
 *.ilk
 .DS_Store
 Thumbs.db
+
+# Local application runtimes and experiments
+bundled/
+runtime/
+real_runs/
+work/
+runs/
+reports/
+tuning/
+*.log
+firmware/

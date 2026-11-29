@@ -4,10 +4,13 @@ from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
 SUBMODULE_PROJECT=ROOT/'firmware'/'TVC_Electronics'
-WORKBENCH_PROJECT=ROOT.parent/'01_硬件飞控'/'TVC_Electronics'
+BUNDLED_SIMULATION_PROJECT=ROOT/'bundled'/'simulation-firmware'/'TVC_Electronics'
+LEGACY_PROJECT=Path(r'C:\\Projects\\代码\\TVC_Electronics')
 # 已保存的工程选择始终优先；全新工作区使用已初始化的飞控子模块。
-DEFAULT_PROJECT=WORKBENCH_PROJECT if (WORKBENCH_PROJECT/'GimbalControl.h').is_file() else SUBMODULE_PROJECT
-GXX=Path(r'C:\msys64\ucrt64\bin\g++.exe')
+DEFAULT_PROJECT=SUBMODULE_PROJECT if (SUBMODULE_PROJECT/'GimbalControl.h').is_file() else LEGACY_PROJECT
+_bundled_gxx=ROOT/'runtime'/'mingw'/'bin'/'g++.exe'
+GXX=_bundled_gxx if _bundled_gxx.is_file() else Path(r'C:\msys64\ucrt64\bin\g++.exe')
+if _bundled_gxx.is_file():os.environ['PATH']=str(_bundled_gxx.parent)+os.pathsep+os.environ.get('PATH','')
 STATE=ROOT/'work/studio_project.json'
 EXTS={'.ino','.h','.hpp','.cpp','.c','.cc'}
 SKIP={'.git','.venv','node_modules','build','dist','backups','tests'}
@@ -41,13 +44,32 @@ def read_source(project,relative):
     if f.stat().st_size>2_000_000:raise ValueError('该文件超过编辑器读取上限。')
     return f.read_text(encoding='utf-8-sig',errors='replace')
 
+def bundled_project():
+    folder=ROOT/'bundled'/'sil'
+    manifest=folder/'manifest.json'
+    if not manifest.is_file():return None
+    build=json.loads(manifest.read_text(encoding='utf-8'))
+    project=BUNDLED_SIMULATION_PROJECT if BUNDLED_SIMULATION_PROJECT.is_dir() else SUBMODULE_PROJECT
+    build.update(dll=str(folder/'controller.dll'),project_path=str(project))
+    if not build_is_current(build):return None
+    return {'project':scan_project(project),'build':build}
+
+
 def current_project():
-    if STATE.exists():return json.loads(STATE.read_text(encoding='utf-8'))
-    return {'project':scan_project(DEFAULT_PROJECT),'build':None}
+    if STATE.exists():
+        state=json.loads(STATE.read_text(encoding='utf-8'))
+        build=state.get('build') or {}
+        if BUNDLED_SIMULATION_PROJECT.is_dir() and build.get('dll')==str(ROOT/'bundled'/'sil'/'controller.dll'):
+            return bundled_project() or state
+        return state
+    return bundled_project() or {'project':scan_project(DEFAULT_PROJECT),'build':None}
 
 def save_state(state):STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding='utf-8')
 
 def build_is_current(build):
+    if build and build.get('adapter')=='tvc-sil':
+        from .firmware_sil import sil_build_is_current
+        return sil_build_is_current(build)
     if not build or not Path(build['dll']).is_file():return False
     for entry in build['files']:
         name=entry['file']
@@ -71,9 +93,6 @@ def build_project(path,persist=True):
         if len(translation_units)>30:raise ValueError('单个适配工程最多支持 30 个 C/C++ 编译单元。')
         if any(not f.resolve().is_relative_to(p) for f in include_dirs):raise ValueError('头文件搜索目录必须在工程内部。')
     queue=[p/'GimbalControl.h',p/'HistoryAttitude.h'] if project['adapter']=='tvc' else [p/n for n in translation_units]
-    if project['adapter']=='tvc' and (p/'ThrustTorqueControl.h').is_file():
-        queue.append(p/'ThrustTorqueControl.h')
-        project['scope']='原工程 Attitude + GimbalPid + ThrustTorqueControl'
     copied={}
     while queue:
         f=queue.pop(0).resolve()
@@ -91,11 +110,11 @@ def build_project(path,persist=True):
     if project['adapter']=='tvc':shutil.copy2(ROOT/'controllers/tvc_adapter.cpp',source/'sim_controller.cpp')
     dll=folder/'controller.dll'
     command=[str(GXX),'-std=c++17','-O2','-shared','-static','-static-libgcc','-static-libstdc++']
-    for d in include_dirs:command+=['-I',str(d.resolve().relative_to(p))]
-    command += translation_units+['-o',str(Path('..')/dll.name)]
+    for d in include_dirs:command+=['-I',str(source/d.resolve().relative_to(p))]
+    command += [str(source/n) for n in translation_units]+['-o',str(dll)]
     env=os.environ.copy();env['PATH']=str(GXX.parent)+os.pathsep+env.get('PATH','')
     start=time.perf_counter()
-    try:result=subprocess.run(command,cwd=source,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=60,env=env,creationflags=0x08000000)
+    try:result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=60,env=env,creationflags=0x08000000)
     except subprocess.TimeoutExpired:raise ValueError('C++ 编译超过 60 秒，已结束编译进程。请检查适配工程。')
     logs=(result.stdout+'\n'+result.stderr).strip()
     (folder/'build.log').write_text(logs,encoding='utf-8')
