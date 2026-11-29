@@ -1,5 +1,7 @@
 # TVC Studio 0.1.2 · 飞控仿真实验室
 
+2026-11-29：配套飞控 2.5.23 新增“超前相位反馈”卡片，通过独立命令配置两轴 P 支路的一阶超前，显示设备开关、时间常数和 X/Y 超前量。输出活动或旧固件不支持时禁止应用；初始80/40 ms、重启默认关闭。当前实际飞控源码仍为 `D:/Code/TVC_Electronics-legacy/TVC_Electronics`，详见其 `docs/phase-lead-feedback.md`。界面回读不是实测舵角，也不证明实物振荡得到改善。
+
 2026-11-29 飞控 2.5.22：普通 PID 保留低幅制动并使用受限方位投影，推力力矩模式修正 X/Y 阻尼坐标；目标联动油门收敛时最低请求为所配置的基础油门。起动仍从零限速上升，停止和故障沿用停止语义。工作工程仍为 `D:/Code/TVC_Electronics-legacy/TVC_Electronics`。优化前源码保存在两个 GitHub 仓库的 `codex/oscillation-baseline-20261129`；优化在 `codex/oscillation-continuous-feedback-20261129`。移动电机质量、重心变化、执行器滞后和反作用均需单独考虑；完整依据见飞控工程的 `docs/oscillation-review-20261129.md`，不能以软件检查代替实物结论。
 
 双击本目录的 **TVC Studio.exe** 启动现代界面的本地仿真应用。也可以使用 `启动TVC Studio.cmd`。优先使用本机 Chrome，独立浏览器资料保存在 `work/chrome-profile/`。运行地址为 <http://127.0.0.1:18768>，仅监听本机。

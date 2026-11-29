@@ -25,7 +25,7 @@ const mountErrors={
   MOUNT_DIRECTIONS_INCONSISTENT:'四个倾斜方向不一致，请按台架俯视图重新采集',
   MOUNT_RETURN_UPRIGHT:'请让箭体回到竖直并保持静止，再保存',
 };
-function describeReason(reason){if(reason==='FAULT_REQUIRES_RESTART')return `重新校准被当前故障拒绝；原始 fault：${S.tele?.fault||'未知，请查看原始故障码区域'}`;return ({THRUST_DIRECTION:'推力方向必须为喷气或吸气',TARGET_RANGE:'目标倾角必须在 X/Y 各 -20°～+20°',TARGET_NOT_READY:'请先启动姿态自动控制再设置目标倾角',TORQUE_NOT_ACTIVE:'推力力矩目标尚未就绪',AZIMUTH_LIMIT:'方位指令超出设备有效行程，目标区间为手动刻度 180°～360°',ELEVATION_CENTER_AT_LIMIT:'俯仰中位必须留出双向行程，请远离端点或重新记录三点',ELEVATION_LIMIT:'俯仰指令超出设备报告的有效行程',THROTTLE_NOT_READY:'自动油门尚未就绪',AUTO_THROTTLE_ACTIVE:'自动油门正在接管电机',THROTTLE_CONFIG:'自动油门参数无效',IMU_NOT_FOUND:'目标 IMU 未检测到，已保留原数据源',INVALID_IMU_SOURCE:'IMU 数据源编号无效',CONTROLLER_BUSY:'已有另一个控制页面连接，请先断开它',AUTH_REQUIRED:'无线认证失败',SESSION_MISMATCH:'连接会话已失效',STALE_COMMAND:'设备数据过期，请重新连接',MODE_LOCKED:'当前不在对应控制模式',NOT_READY:'设备尚未准备好',STOP_OUTPUTS_FIRST:'请先停止全部输出',WORLD_NOT_READY:'世界坐标系尚未建立',CONFIG_MISMATCH:'电调配置已变化，请重试',OLD_EPOCH:'控制状态已变化，请重试'})[reason]||reason;}
+function describeReason(reason){if(reason==='FAULT_REQUIRES_RESTART')return `重新校准被当前故障拒绝；原始 fault：${S.tele?.fault||'未知，请查看原始故障码区域'}`;return ({CASCADE_CONFIG:'双环 PID 参数无效，原配置保持不变',CASCADE_TORQUE_CONFLICT:'请先关闭双环 PID，再启用推力力矩模式',CASCADE_IMU_STALE:'双环 IMU 超过 50 ms 无新数据，输出已停止',THRUST_DIRECTION:'推力方向必须为喷气或吸气',TARGET_RANGE:'目标倾角必须在 X/Y 各 -20°～+20°',TARGET_NOT_READY:'请先启动姿态自动控制再设置目标倾角',TORQUE_NOT_ACTIVE:'推力力矩目标尚未就绪',AZIMUTH_LIMIT:'方位指令超出设备有效行程，目标区间为手动刻度 180°～360°',ELEVATION_CENTER_AT_LIMIT:'俯仰中位必须留出双向行程，请远离端点或重新记录三点',ELEVATION_LIMIT:'俯仰指令超出设备报告的有效行程',THROTTLE_NOT_READY:'自动油门尚未就绪',AUTO_THROTTLE_ACTIVE:'自动油门正在接管电机',THROTTLE_CONFIG:'自动油门参数无效',IMU_NOT_FOUND:'目标 IMU 未检测到，已保留原数据源',INVALID_IMU_SOURCE:'IMU 数据源编号无效',CONTROLLER_BUSY:'已有另一个控制页面连接，请先断开它',AUTH_REQUIRED:'无线认证失败',SESSION_MISMATCH:'连接会话已失效',STALE_COMMAND:'设备数据过期，请重新连接',MODE_LOCKED:'当前不在对应控制模式',NOT_READY:'设备尚未准备好',STOP_OUTPUTS_FIRST:'请先停止全部输出',WORLD_NOT_READY:'世界坐标系尚未建立',CONFIG_MISMATCH:'电调配置已变化，请重试',OLD_EPOCH:'控制状态已变化，请重试'})[reason]||reason;}
 
 function acceptPacket(p){
   if(!p||p.v!==VERSION||p.session!==S.session)return;
@@ -545,6 +545,35 @@ function renderImu1(packet,isFresh){
 const pidInputs={'kp-x':'kp_x','ki-x':'ki_x','kd-x':'kd_x','kp-y':'kp_y','ki-y':'ki_y','kd-y':'kd_y','max-tilt':'max_tilt_deg','azimuth-zero':'azimuth_zero_deg','sign-x':'sign_x','sign-y':'sign_y'};
 function formatVector(values,digits){return Array.isArray(values)&&values.length===3?values.map(v=>Number.isFinite(v)?v.toFixed(digits):'—').join(' / '):'— / — / —';}
 function settingsFromPacket(p){const c=p?.control,pid=c?.pid;if(!pid?.x||!pid?.y)return null;return {kp_x:pid.x.kp,ki_x:pid.x.ki,kd_x:pid.x.kd,kp_y:pid.y.kp,ki_y:pid.y.ki,kd_y:pid.y.kd,max_tilt_deg:pid.output_limit_deg,azimuth_zero_deg:c.azimuth_zero_deg,sign_x:c.sign_x,sign_y:c.sign_y,trim_x_deg:pid.trim_x_deg,trim_y_deg:pid.trim_y_deg};}
+export async function configurePhaseLead(enabled,zeroMs,poleMs){
+  if(!S.tele?.control?.phase_lead)throw Error('当前固件未提供超前反馈，请更新到 2.5.23 或更新版本');
+  const zero=Number(zeroMs),pole=Number(poleMs);
+  if(typeof enabled!=='boolean'||!Number.isFinite(zero)||!Number.isFinite(pole)||
+      pole<5||zero<pole||zero>500||zero>4*pole)throw Error('超前参数需满足 5 ≤ Tp ≤ Tz ≤ 500 ms，且 Tz/Tp ≤ 4');
+  if(outputsActive())throw Error('请先停止全部输出，再应用超前反馈');
+  await operation('phase-lead',async t=>{
+    const ack=await command('phase_lead_config',{enabled,zero_ms:zero,pole_ms:pole},2000,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control?.phase_lead?.enabled===enabled&&
+      Math.abs(p.control.phase_lead.zero_ms-zero)<.001&&Math.abs(p.control.phase_lead.pole_ms-pole)<.001,2500,t);
+  });
+}
+export async function configureCascade(settings){
+  if(!S.tele?.control?.cascade)throw Error('当前固件未提供双环 PID，请更新到 2.5.24 或更新版本');
+  if(S.tele.operating_mode!=='ATTITUDE')throw Error('请先切换到姿态模式');
+  if(outputsActive())throw Error('请先停止全部输出，再应用双环 PID');
+  if(settings.enabled&&S.tele.control.model_enabled)throw Error('双环 PID 不能与模型换算同时启用');
+  const inRange=(key,low,high)=>Number.isFinite(settings[key])&&settings[key]>=low&&settings[key]<=high;
+  if(typeof settings.enabled!=='boolean'||!['x','y'].every(axis=>
+      inRange('angle_kp_'+axis,.001,10)&&inRange('rate_kp_'+axis,.001,10)&&
+      inRange('rate_ki_'+axis,0,2)&&inRange('rate_kd_'+axis,0,2))||
+      !inRange('max_rate_dps',1,90)||!inRange('filter_ms',5,200)||!inRange('integral_limit_deg',0,15))
+    throw Error('双环参数超出范围：外环/内环 P > 0 且 ≤ 10，I/D 0～2，速度 1～90°/s，滤波 5～200 ms，积分限幅 0～15°');
+  await operation('cascade',async t=>{
+    const ack=await command('cascade_config',settings,2000,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control?.cascade?.enabled===settings.enabled&&
+      Object.entries(settings).every(([key,value])=>key==='enabled'||Math.abs(p.control.cascade[key]-value)<.001),2500,t);
+  });
+}
 async function applyPid(){
   const settings=validatePidSettings(Object.fromEntries(Object.entries(pidInputs).map(([id,key])=>[key,Number($(id).value)])));
   if(S.tele?.control?.model_enabled===false && Number.isFinite(S.tele.control?.pid?.trim_x_deg)){
