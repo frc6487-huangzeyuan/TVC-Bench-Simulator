@@ -10,4 +10,10 @@ export type Frame={control_law?:'pid'|'model';kind:string;status:string;time:num
 export type Build={id:string;fingerprint:string;files:{file:string;sha256:string}[];seconds:number;scope:string;adapter:string;compiled_at:string;log:string;project_path:string};
 export type Project={path:string;name:string;files:{path:string;bytes:number}[];file_count:number;adapter:string|null;firmware:string;scope:string;supported:boolean};
 export type Summary={id:string;status:string;message:string;duration_s:number;sample_count:number;peak_tilt_deg:number|null;rms_tilt_deg:number|null;final_tilt_deg:number|null;settling_time_s:number|null;limited_pct:number;created_at:string;controller:string;scope:string;mass_calibrated:boolean;seed:number;preparation?:{status:string;duration_s:number;release_servo_deg?:number[]}|null};
+export function chartSample(f:Frame):Sample{
+ return {
+  time:f.time,x:f.x,y:f.y,est_x:f.est_x,est_y:f.est_y,thrust:f.thrust,
+  azimuth:f.servo_deg?.[0],elevation:f.servo_deg?.[1]-135,p:f.pid?.[0],i:f.pid?.[1],d:f.pid?.[2]
+ };
+}
 export type Sample={time:number;x:number;y:number;est_x:number;est_y:number;thrust:number;[key:string]:unknown};

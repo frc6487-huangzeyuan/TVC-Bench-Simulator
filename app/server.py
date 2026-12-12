@@ -5,6 +5,7 @@ from fastapi import FastAPI,HTTPException,Request,WebSocket,WebSocketDisconnect
 from fastapi.responses import FileResponse,Response,JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from . import ide,ide_language,ide_debug,ide_analysis,ide_git
 from .compiler import ROOT,DEFAULT_PROJECT,SUBMODULE_PROJECT,BUNDLED_SIMULATION_PROJECT,current_project,bundled_project,save_state,scan_project,read_source,build_project,build_is_current
 from .simulation import Experiment,SimulationManager,META,device_model,parameter_preview
 from .tuning import TuningManager,TuningRequest,GAINS,ACTIVE
@@ -38,7 +39,7 @@ class RecordStart(BaseModel):transport:str
 
 def wrap_error(fn):
     try:return fn()
-    except (ValueError,FileNotFoundError,PermissionError) as e:raise HTTPException(400,str(e))
+    except (ValueError,OSError,subprocess.TimeoutExpired) as e:raise HTTPException(400,str(e))
 
 FIELD_LABELS={'throttle_pct':'基准油门','max_thrust_n':'满油门推力','mass_scale':'质量倍率','cg_offset_mm':'重心偏移',
  'bearing_damping':'轴承阻尼','servo_tau_s':'舵机时间常数','servo_torque_nm':'舵机扭矩','servo_speed_deg_s':'舵机速度',
@@ -56,7 +57,10 @@ def short_value(value):
 
 @app.get('/api/bootstrap')
 def bootstrap():
-    state=current_project();state['build_current']=build_is_current(state.get('build'))
+    state=current_project()
+    if Path(state['project']['path']).is_dir():
+        state['project']=scan_project(state['project']['path'])
+    state['build_current']=build_is_current(state.get('build'))
     settings=ROOT/'work/studio_settings.json'
     cfg=Experiment(**json.loads(settings.read_text(encoding='utf-8'))).model_dump() if settings.exists() else Experiment().model_dump()
     packaged=scan_project(SUBMODULE_PROJECT) if BUNDLED_SIMULATION_PROJECT.is_dir() and SUBMODULE_PROJECT.is_dir() else None
@@ -70,9 +74,10 @@ def bootstrap():
 @app.post('/api/project/scan')
 @app.post('/api/project/refresh')
 def project_scan(body:ProjectRequest):
-    project=wrap_error(lambda:scan_project(body.path));old=current_project()
-    state={'project':project,'build':old.get('build') if old['project']['path']==project['path'] else None}
-    save_state(state);return state|{'build_current':build_is_current(state.get('build'))}
+    with execution_lock:
+        project=wrap_error(lambda:scan_project(body.path));old=current_project()
+        state={'project':project,'build':old.get('build') if old['project']['path']==project['path'] else None}
+        save_state(state);return state|{'build_current':build_is_current(state.get('build'))}
 
 @app.post('/api/project/choose-folder')
 def choose_project_folder(body:ProjectRequest,request:Request):
@@ -103,7 +108,8 @@ def project_source(body:SourceRequest):return {'content':wrap_error(lambda:read_
 
 @app.post('/api/project/build')
 def project_build(body:ProjectRequest):
-    return wrap_error(lambda:build_project(body.path))|{'build_current':True}
+    with execution_lock:
+        return wrap_error(lambda:build_project(body.path))|{'build_current':True}
 
 @app.post('/api/project/build-sil')
 def project_build_sil(body:ProjectRequest,request:Request):
@@ -131,10 +137,11 @@ def template():return {'content':(ROOT/'controllers/example/sim_controller.cpp')
 
 @app.post('/api/adapter/save')
 def save_adapter(body:AdapterRequest):
-    if len(body.content)>500000:raise HTTPException(400,'适配器源码过大。')
-    path=ROOT/'controllers/custom';path.mkdir(exist_ok=True)
-    (path/'sim_controller.cpp').write_text(body.content,encoding='utf-8')
-    project=scan_project(path);save_state({'project':project,'build':None});return {'project':project,'build':None,'build_current':False}
+    with execution_lock:
+        if len(body.content)>500000:raise HTTPException(400,'适配器源码过大。')
+        path=ROOT/'controllers/custom';path.mkdir(exist_ok=True)
+        (path/'sim_controller.cpp').write_text(body.content,encoding='utf-8')
+        project=scan_project(path);save_state({'project':project,'build':None});return {'project':project,'build':None,'build_current':False}
 
 @app.post('/api/project/use-bundled-sil')
 def use_bundled_sil(request:Request):
@@ -212,6 +219,65 @@ def local_request(request:Request):
     origin=request.headers.get('origin')
     if origin and origin not in ('http://127.0.0.1:18768','http://localhost:18768'):
         raise HTTPException(403,'仅允许本地控制台访问。')
+
+@app.post('/api/ide/workspace')
+def ide_workspace(body:ProjectRequest,request:Request):
+    local_request(request)
+    with execution_lock:
+        return wrap_error(lambda:ide.workspace(body.path))
+
+@app.post('/api/ide/save')
+def ide_save(body:ide.SaveRequest,request:Request):
+    local_request(request)
+    with execution_lock:
+        return wrap_error(lambda:ide.save(body))
+
+@app.post('/api/ide/format')
+def ide_format(body:ide.FormatRequest,request:Request):
+    local_request(request)
+    return wrap_error(lambda:ide.format_source(body.content))
+
+@app.post('/api/ide/analyze')
+def ide_analyze(body:ide_analysis.AnalysisRequest,request:Request):
+    local_request(request)
+    return wrap_error(lambda:ide_analysis.analyze(body))
+
+@app.post('/api/ide/git/{action}')
+def ide_git_action(action:str,body:ide_git.GitRequest,request:Request):
+    local_request(request)
+    actions={'status':ide_git.status,'diff':ide_git.diff,'stage':ide_git.stage,'unstage':ide_git.unstage,'commit':ide_git.commit}
+    if action not in actions:raise HTTPException(404,'不支持的 Git 操作。')
+    return wrap_error(lambda:actions[action](body))
+
+@app.post('/api/ide/snapshot')
+def ide_snapshot(body:SourceRequest,request:Request):
+    local_request(request)
+    return wrap_error(lambda:ide.snapshot(body.project,body.file))
+
+@app.post('/api/ide/compile')
+def ide_compile(body:ide.CompileRequest,request:Request):
+    local_request(request)
+    with execution_lock:
+        if manager.poll()['status'] in ('running','paused','starting') or tuner.poll()['status'] in ACTIVE:
+            raise HTTPException(409,'请先停止正在运行的实验或调参。')
+        state,reused=wrap_error(lambda:ide.compile_source(body))
+        save_state(state)
+        result=wrap_error(lambda:manager.start(body.run,state['build'],capture_pose=True)) if body.run else None
+        return state|{'build_current':True,'reused':reused,'run':result}
+
+@app.websocket('/api/ide/debug')
+async def ide_debug_session(ws:WebSocket):
+    if not allowed_local_origin(ws):
+        await ws.close(code=1008)
+        return
+    await ide_debug.session(ws)
+
+@app.websocket('/api/ide/language')
+async def ide_language_session(ws:WebSocket):
+    if not allowed_local_origin(ws):
+        await ws.close(code=1008)
+        return
+    await ide_language.session(ws)
 
 @app.get('/api/real/model')
 def real_model():
@@ -365,7 +431,7 @@ def save_parameters(cfg:Experiment):
 
 @app.post('/api/simulation/action')
 def action(body:ActionRequest):
-    if body.action not in ['pause','resume','stop','disturb']:raise HTTPException(400,'未知实验操作。')
+    if body.action not in ['pause','resume','stop','disturb','step']:raise HTTPException(400,'未知实验操作。')
     if abs(body.x)>2 or abs(body.y)>2:raise HTTPException(400,'扰动力矩范围为 ±2 N·m。')
     wrap_error(lambda:manager.command(body.action,x=body.x,y=body.y));return {'ok':True}
 

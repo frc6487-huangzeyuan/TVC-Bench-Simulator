@@ -5,7 +5,7 @@
 import ctypes as ct
 import hashlib,json,os,re,shutil,struct,subprocess,time,uuid,zlib
 from pathlib import Path
-from .compiler import ROOT,GXX,scan_project,save_state
+from .compiler import ROOT,GXX,scan_project,save_state,compiler_environment
 from .firmware_build import FirmwareBuilder,source_fingerprint
 
 HOST=ROOT/'controllers/firmware_sil'
@@ -83,7 +83,7 @@ def build_firmware_sil(path,persist=True):
              '-DARDUINOJSON_ENABLE_ARDUINO_STRING=0','-DARDUINOJSON_ENABLE_ARDUINO_STREAM=0',
              '-I',str(source/'host'),'-I',str(source),'-I',str(source/'arduinojson'),
              str(source/'host/runtime.cpp'),'-o',str(dll)]
-    result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=120,
+    result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=120,env=compiler_environment(folder),
         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     log=result.stdout+'\n'+result.stderr;(folder/'build.log').write_text(log,encoding='utf-8')
     if result.returncode:raise ValueError('完整飞控 SIL 编译失败\n'+log[-12000:])

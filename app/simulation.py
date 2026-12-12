@@ -307,14 +307,17 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
             inp.truth_rotation[:]=data.site_xmat[site];inp.sample_age_s=max(0,data.time-last_sample_t)
         fill_input(.005)
         if sil is None and lib.sim_sample(ct.byref(inp)):raise RuntimeError('姿态估计初始化失败，请检查控制器输入单位。')
-        tick=0;force=0.;rpm=0.;paused=False;pause_wall=0.;start_wall=time.perf_counter();push_until=-1.;push=np.zeros(3)
+        step_once=False;tick=0;force=0.;rpm=0.;paused=False;pause_wall=0.;start_wall=time.perf_counter();push_until=-1.;push=np.zeros(3)
         while data.time<cfg.duration_s-1e-9:
             while True:
                 try:cmd=commands.get_nowait()
                 except queue.Empty:break
                 if cmd['action']=='stop':reason='stopped';message='实验已停止';break
                 if cmd['action']=='pause' and not paused:paused=True;pause_wall=time.perf_counter()
-                if cmd['action']=='resume' and paused:start_wall+=time.perf_counter()-pause_wall;paused=False
+                if cmd['action'] in ('resume','step') and paused:
+                    start_wall+=time.perf_counter()-pause_wall
+                    paused=False
+                    step_once=cmd['action']=='step'
                 if cmd['action']=='disturb':
                     push=np.array([cmd.get('x',0),cmd.get('y',.15),0.]);push_until=data.time+.15
             if reason=='stopped':break
@@ -404,6 +407,8 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                   'rtf':data.time/max(elapsed,.001)}
                 if sil is not None:packet['firmware_state']=sil.latest.copy()
                 history.append(packet.copy() if capture_pose else {k:v for k,v in packet.items() if k!='pose'});outbox.put(packet)
+                if step_once:
+                    paused=True;step_once=False;pause_wall=time.perf_counter()
             if cfg.realtime:
                 wait=start_wall+data.time-time.perf_counter()
                 if wait>.0001:time.sleep(min(wait,.01))
@@ -461,14 +466,14 @@ class SimulationManager:
         self.outbox=None;self.commands=None;self.done=True;self.last_update=time.monotonic()
         self.capture=[];self.current_config=None;self.current_build=None
     @synchronized
-    def start(self,cfg,build):
+    def start(self,cfg,build,capture_pose=False):
         self.poll()
         if self.process and self.process.is_alive():raise ValueError('请先停止当前实验。')
         self.run_id=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:5]
         self.outbox=self.context.Queue();self.commands=self.context.Queue();self.done=False
         self.capture=[];self.current_config=cfg.model_dump();self.current_build=build
         self.latest=idle_packet()|{'status':'starting','run_id':self.run_id,'time':0};self.last_update=time.monotonic()
-        self.process=self.context.Process(target=run_experiment,args=(cfg.model_dump(),build,self.run_id,self.outbox,self.commands),daemon=True)
+        self.process=self.context.Process(target=run_experiment,args=(cfg.model_dump(),build,self.run_id,self.outbox,self.commands),kwargs={"capture_pose":capture_pose},daemon=True)
         self.process.start();return {'run_id':self.run_id,'status':'starting'}
     @synchronized
     def poll(self):

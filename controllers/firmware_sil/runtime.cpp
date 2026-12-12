@@ -18,9 +18,9 @@ namespace sil {
  std::vector<std::unique_ptr<Task>> tasks;
  Task* current=nullptr;
  void(*irq[64])()={};
- int levels[64]={},pins[3]={-1,-1,-1};
- uint32_t duty[3]={},hz[3]={},bits[3]={};
- bool attached[3]={};
+ int levels[64]={},pins[4]={-1,-1,-1,-1};
+ uint32_t duty[4]={},hz[4]={},bits[4]={};
+ bool attached[4]={};
  std::string error;
  void sleepUntil(uint64_t time){if(!current){now=std::max(now,time);return;}current->wake=time;SwitchToFiber(root);}
  void WINAPI taskEntry(void*p){auto*t=static_cast<Task*>(p);try{t->fn(t->arg);}catch(const std::exception&e){error=e.what();}catch(...){error="SIL task exception";}t->wake=UINT64_MAX;SwitchToFiber(root);}
@@ -43,9 +43,9 @@ void pinMode(int,int){}
 void digitalWrite(int p,int v){sil::levels[p]=v;}
 int digitalRead(int p){return sil::levels[p];}
 void attachInterrupt(int p,void(*fn)(),int){sil::irq[p]=fn;}
-bool ledcAttachChannel(int p,uint32_t hz,uint8_t bits,uint8_t ch){if(ch>=3)return false;sil::pins[ch]=p;sil::hz[ch]=hz;sil::bits[ch]=bits;sil::attached[ch]=true;return true;}
-bool ledcWriteChannel(uint8_t ch,uint32_t duty){if(ch>=3||!sil::attached[ch])return false;sil::duty[ch]=duty;return true;}
-bool ledcDetach(int p){for(int ch=0;ch<3;++ch)if(sil::pins[ch]==p){sil::attached[ch]=false;sil::duty[ch]=0;}return true;}
+bool ledcAttachChannel(int p,uint32_t hz,uint8_t bits,uint8_t ch){if(ch>=4)return false;sil::pins[ch]=p;sil::hz[ch]=hz;sil::bits[ch]=bits;sil::attached[ch]=true;return true;}
+bool ledcWriteChannel(uint8_t ch,uint32_t duty){if(ch>=4||!sil::attached[ch])return false;sil::duty[ch]=duty;return true;}
+bool ledcDetach(int p){for(int ch=0;ch<4;++ch)if(sil::pins[ch]==p){sil::attached[ch]=false;sil::duty[ch]=0;}return true;}
 uint32_t esp_random(){static uint32_t x=0x65a31a77;x^=x<<13;x^=x>>17;x^=x<<5;return x;}
 
 #include "TVC_Electronics.ino.cpp"

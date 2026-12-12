@@ -10,6 +10,10 @@ def open_window():
             with urllib.request.urlopen(url+'/api/bootstrap',timeout=1) as r:
                 if r.status==200:break
         except Exception:time.sleep(.2)
+    # 前端重建后让桌面窗口重新获取入口页面。
+    index=ROOT/'frontend/dist/index.html'
+    if index.is_file():
+        url+=f'/?build={index.stat().st_mtime_ns}'
     browser=next((p for p in [ROOT/'runtime/chromium/chrome-win/chrome.exe',Path(r'C:\Program Files\Google\Chrome\Application\chrome.exe'),
         Path(r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'),
         Path.home()/'AppData/Local/Google/Chrome/Application/chrome.exe'] if p.is_file()),None)

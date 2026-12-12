@@ -7,11 +7,11 @@ export default function FirmwareBuild({projectPath,revision}:{projectPath?:strin
  useEffect(()=>{let disposed=false,timer:ReturnType<typeof setTimeout>;const poll=async()=>{try{const s=await api('/api/firmware/build');if(disposed)return;setError('');setState(s);if(s.status==='running')timer=setTimeout(poll,1000);}catch(e){if(!disposed){setError(e instanceof Error?e.message:String(e));timer=setTimeout(poll,3000);}}};void poll();return()=>{disposed=true;clearTimeout(timer);};},[projectPath,revision,state.status==='running']);
  const start=async()=>{if(!projectPath)return;setStarting(true);setError('');try{setState(await api('/api/firmware/build',{path:projectPath}));}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setStarting(false);}};
  const running=state.status==='running';
- return <section className="panel firmware-build"><div className="page-heading"><div><h2>ESP32 固件编译</h2><p>生成主控固件文件，使用 Arduino 工程中的真实硬件代码；不会自动烧录。</p></div><button className="button primary" disabled={!projectPath||running||starting} onClick={()=>void start()}>{running||starting?<LoaderCircle className="spin" size={15}/>:<Cpu size={15}/>} {running||starting?'正在编译 ESP32…':'编译 ESP32 固件'}</button></div>
+ return <section className="panel firmware-build"><div className="page-heading"><div><h2>ESP32 固件编译</h2><p>仅编译，不烧录</p></div><button className="button primary" disabled={!projectPath||running||starting} onClick={()=>void start()}>{running||starting?<LoaderCircle className="spin" size={15}/>:<Cpu size={15}/>} {running||starting?'正在编译 ESP32…':'编译 ESP32 固件'}</button></div>
   <p className="field-note">ESP32-S3 · 16 MB Flash · OPI PSRAM · 原生 USB CDC</p>
   {error&&<p className="tuning-inline-error" role="alert">{error}</p>}
   {state.message&&<p className={state.status==='error'?'tuning-inline-error':'field-note'} role="status">{state.message}{state.seconds!==undefined?` · ${state.seconds}s`:''}</p>}
-  {running&&<div className="build-progress" role="status"><LoaderCircle className="spin" size={15}/><span>{state.phase||'准备编译环境'} · 已用 {Math.floor(state.elapsed_s||0)} 秒</span><small>进度依据编译器输出，耗时取决于缓存与工程大小</small></div>}
+  {running&&<div className="build-progress" role="status"><LoaderCircle className="spin" size={15}/><span>{state.phase||'准备编译环境'} · 已用 {Math.floor(state.elapsed_s||0)} 秒</span></div>}
   {state.project_path&&<p className="field-note">编译工程：{state.project_path}{state.firmware?` · ${state.firmware}`:''}</p>}
   {state.status==='completed'&&state.source_current===false&&<p className="tuning-inline-error">源码已变化，此固件不再对应当前源码，请重新编译。</p>}
   {state.output_dir&&<p className="field-note">输出目录：{state.output_dir}</p>}

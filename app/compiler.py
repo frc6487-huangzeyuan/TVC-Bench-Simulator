@@ -64,7 +64,10 @@ def current_project():
         return state
     return bundled_project() or {'project':scan_project(DEFAULT_PROJECT),'build':None}
 
-def save_state(state):STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding='utf-8')
+def save_state(state):
+    temp=STATE.with_suffix('.tmp')
+    temp.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding='utf-8')
+    temp.replace(STATE)
 
 def build_is_current(build):
     if build and build.get('adapter')=='tvc-sil':
@@ -79,7 +82,7 @@ def build_is_current(build):
         if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()!=entry['sha256']:return False
     return True
 
-def build_project(path,persist=True):
+def build_project(path,persist=True,debug=False):
     project=scan_project(path)
     if not project['supported']:raise ValueError('此工程需要仿真适配器。可先打开接口示例，使用 sim_controller.cpp 接入控制循环。Arduino 外设与网络代码不直接在电脑执行。')
     if not GXX.is_file():raise ValueError('未找到本机 C++ 编译器：'+str(GXX))
@@ -99,7 +102,7 @@ def build_project(path,persist=True):
         if f in copied:continue
         if not f.is_relative_to(p):raise ValueError('源码引用位于工程目录外：'+str(f))
         rel=f.relative_to(p);dest=source/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(f,dest)
-        copied[f]={'file':rel.as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()}
+        copied[f]={'file':rel.as_posix(),'sha256':hashlib.sha256(dest.read_bytes()).hexdigest()}
         for name in re.findall(r'^\s*#\s*include\s*"([^"]+)"',f.read_text(encoding='utf-8-sig',errors='replace'),re.M):
             if name=='sim_api.h':continue
             dep=f.parent/name
@@ -110,9 +113,10 @@ def build_project(path,persist=True):
     if project['adapter']=='tvc':shutil.copy2(ROOT/'controllers/tvc_adapter.cpp',source/'sim_controller.cpp')
     dll=folder/'controller.dll'
     command=[str(GXX),'-std=c++17','-O2','-shared','-static','-static-libgcc','-static-libstdc++']
+    if debug:command+=['-O0','-g','-fno-omit-frame-pointer']
     for d in include_dirs:command+=['-I',str(source/d.resolve().relative_to(p))]
     command += [str(source/n) for n in translation_units]+['-o',str(dll)]
-    env=os.environ.copy();env['PATH']=str(GXX.parent)+os.pathsep+env.get('PATH','')
+    env=compiler_environment(folder)
     start=time.perf_counter()
     try:result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=60,env=env,creationflags=0x08000000)
     except subprocess.TimeoutExpired:raise ValueError('C++ 编译超过 60 秒，已结束编译进程。请检查适配工程。')
@@ -130,3 +134,13 @@ def build_project(path,persist=True):
     (folder/'manifest.json').write_text(json.dumps(build,ensure_ascii=False,indent=2),encoding='utf-8')
     if persist:save_state({'project':project,'build':build})
     return {'project':project,'build':build}
+
+
+def compiler_environment(folder):
+    # MinGW may be unable to create files in the inherited Windows Temp directory.
+    # Keep each compilation's intermediate files alongside its own build output.
+    temporary=folder/'temp';temporary.mkdir(parents=True,exist_ok=True)
+    env=os.environ.copy()
+    env['PATH']=str(GXX.parent)+os.pathsep+env.get('PATH','')
+    env['TEMP']=env['TMP']=env['TMPDIR']=str(temporary)
+    return env

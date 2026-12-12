@@ -2,15 +2,34 @@ import {useEffect,useRef,useState} from 'react';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {STLLoader} from 'three/addons/loaders/STLLoader.js';
-import {RotateCcw,Scan,Grid2X2,Move3D,LoaderCircle} from 'lucide-react';
+import {RotateCcw,Box,Grid2X2,LoaderCircle,Maximize,Minimize} from 'lucide-react';
 import type {Frame,Pose,BodyPreview,Triple} from './types';
 
-const colors:Record<string,number>={base:0x76818a,outer_frame:0x4a555e,rocket_body:0x238b94,azimuth_stage:0x29323c,thrust_unit:0xc27d50};
+const colors:Record<string,number>={base:0x9cabb8,outer_frame:0x788999,rocket_body:0x249eaa,azimuth_stage:0x29323c,thrust_unit:0xc27d50};
 type Overlay={body:BodyPreview;totalCom:Triple;showInertia:boolean};
 type DeviceStatus={text:string;live:boolean};
 export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'pose'|'thrust'>&Partial<Frame>)|null;overlay?:Overlay;deviceStatus?:DeviceStatus}){
   const host=useRef<HTMLDivElement>(null),latest=useRef(frame),reset=useRef(()=>{}),gridToggle=useRef(()=>{}),wireToggle=useRef(()=>{});
   const [loading,setLoading]=useState(true),[error,setError]=useState(''),[grid,setGrid]=useState(true),[wire,setWire]=useState(false);
+  const container=useRef<HTMLDivElement>(null);
+  const [fullscreen,setFullscreen]=useState(false);
+  const [viewError,setViewError]=useState('');
+  const changeView=useRef((view:string)=>{});
+  useEffect(()=>{
+    const owner=container.current!.ownerDocument;
+    const sync=()=>setFullscreen(owner.fullscreenElement===container.current);
+    owner.addEventListener('fullscreenchange',sync);
+    return ()=>owner.removeEventListener('fullscreenchange',sync);
+  },[]);
+  async function toggleFullscreen(){
+    setViewError('');
+    try{
+      if(fullscreen) await container.current?.ownerDocument.exitFullscreen();
+      else await container.current?.requestFullscreen();
+    }catch{
+      setViewError('当前窗口无法切换全屏');
+    }
+  }
   latest.current=frame;
   const overlayRef=useRef(overlay);overlayRef.current=overlay;
   useEffect(()=>{
@@ -25,14 +44,21 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
     const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.minDistance=.4;controls.maxDistance=3;
     controls.maxPolarAngle=Math.PI*.89;controls.target.set(0,0,.27);
     const home=()=>{camera.position.set(.9,-1.12,.9);controls.target.set(0,0,.26);controls.update();};home();reset.current=home;
+    changeView.current=view=>{
+      controls.target.set(0,0,.26);
+      if(view==='front')camera.position.set(0,-1.58,.26);
+      if(view==='side')camera.position.set(1.58,0,.26);
+      if(view==='top')camera.position.set(0,-.001,1.84);
+      controls.update();
+    };
     scene.add(new THREE.HemisphereLight(0xbfd8eb,0x222b30,3));
     const key=new THREE.DirectionalLight(0xffe6d0,3.5);key.position.set(1,-1,2);key.castShadow=true;
     key.shadow.mapSize.set(2048,2048);Object.assign(key.shadow.camera,{left:-.8,right:.8,top:.8,bottom:-.8,near:.1,far:5});key.shadow.bias=-.0003;scene.add(key);
     const rim=new THREE.DirectionalLight(0x7bc7d7,2);rim.position.set(-1,.5,1);scene.add(rim);
-    const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.MeshStandardMaterial({color:0x1a2229,roughness:.95,metalness:.05}));
+    const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.MeshStandardMaterial({color:0x131d29,roughness:.95,metalness:.05}));
     floor.position.z=-.002;floor.receiveShadow=true;scene.add(floor);
-    const gridHelper=new THREE.GridHelper(4,80,0x50616d,0x2b3944);gridHelper.rotation.x=Math.PI/2;gridHelper.position.z=-.001;
-    (gridHelper.material as THREE.Material).transparent=true;(gridHelper.material as THREE.Material).opacity=.24;scene.add(gridHelper);gridToggle.current=()=>gridHelper.visible=!gridHelper.visible;
+    const gridHelper=new THREE.GridHelper(4,80,0x617c94,0x30485d);gridHelper.rotation.x=Math.PI/2;gridHelper.position.z=-.001;
+    (gridHelper.material as THREE.Material).transparent=true;(gridHelper.material as THREE.Material).opacity=.31;scene.add(gridHelper);gridToggle.current=()=>gridHelper.visible=!gridHelper.visible;
     const meshes:Record<string,THREE.Mesh>={};const loader=new STLLoader();let count=0;
     Object.entries(colors).forEach(([name,color])=>loader.load(`/meshes/${name}.stl`,geometry=>{
       if(disposed){geometry.dispose();return;}
@@ -46,7 +72,17 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
     const total=new THREE.Mesh(new THREE.SphereGeometry(.006,16,12),new THREE.MeshBasicMaterial({color:0x79c6c5,depthTest:false}));total.renderOrder=11;scene.add(total);
     const ellipsoid=new THREE.Mesh(new THREE.SphereGeometry(1,24,16),new THREE.MeshBasicMaterial({color:0xe1ac76,transparent:true,opacity:.18,wireframe:true,depthTest:false}));ellipsoid.renderOrder=9;scene.add(ellipsoid);
     const cgAxes=new THREE.AxesHelper(.07);scene.add(cgAxes);
-    const resize=new ResizeObserver(()=>{const w=el.clientWidth,h=el.clientHeight;renderer.setSize(w,h);camera.aspect=w/Math.max(h,1);camera.updateProjectionMatrix();});resize.observe(el);
+    const resize=new ResizeObserver(()=>{
+      const w=el.clientWidth,h=el.clientHeight;
+      if(!w||!h)return;
+      renderer.setSize(w,h);
+      camera.aspect=w/h;
+      // 窄窗口按水平视野适配台架，保留用户当前的相机位置。
+      const halfAngle=THREE.MathUtils.degToRad(18);
+      camera.fov=THREE.MathUtils.radToDeg(2*Math.atan(Math.tan(halfAngle)/Math.min(1,camera.aspect)));
+      camera.updateProjectionMatrix();
+    });
+    resize.observe(el);
     const draw=()=>{
       if(disposed)return;
       const f=latest.current;
@@ -68,11 +104,20 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
     };draw();
     return()=>{disposed=true;cancelAnimationFrame(animation);resize.disconnect();controls.dispose();scene.traverse(o=>{if(o instanceof THREE.Mesh){o.geometry.dispose();(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.dispose());}});renderer.dispose();renderer.domElement.remove();};
   },[]);
-  return <div className="scene-wrap"><div className="scene-canvas" ref={host}/>
-    <div className="scene-label"><span className={deviceStatus&&!deviceStatus.live?'offline-dot':'live-dot'}/>{deviceStatus?deviceStatus.text:overlay?'质量分布':'物理场景'}{!deviceStatus&&<span className="scene-label-muted">{overlay?'COM · INERTIA':'MUJOCO · 1 kHz'}</span>}</div>
-    <div className="scene-tools"><button title="恢复视角" onClick={()=>reset.current()}><RotateCcw size={16}/></button><button title="网格" className={grid?'selected':''} onClick={()=>{gridToggle.current();setGrid(!grid);}}><Grid2X2 size={16}/></button><button title="线框" className={wire?'selected':''} onClick={()=>{wireToggle.current();setWire(!wire);}}><Scan size={16}/></button></div>
-    <div className="scene-bottom"><span><Move3D size={14}/>拖动旋转 · 滚轮缩放</span><span>5 个刚体 <i/> 4 个关节 <i/> SI 单位</span></div>
-    {loading&&<div className="scene-loading"><LoaderCircle className="spin" size={25}/><span>载入你的台架模型</span></div>}
+  return <div ref={container} className="scene-wrap"><div className="scene-canvas" aria-label="三维视图，拖动旋转，滚轮缩放" ref={host}/>
+    <div className="scene-label"><span className={deviceStatus&&!deviceStatus.live?'offline-dot':'live-dot'}/>{deviceStatus?deviceStatus.text:overlay?'质量分布':'双轴台架'}</div>
+    <div className="scene-tools">
+      <button title="正视图" onClick={()=>changeView.current('front')}>正</button>
+      <button title="侧视图" onClick={()=>changeView.current('side')}>侧</button>
+      <button title="俯视图" onClick={()=>changeView.current('top')}>俯</button>
+      <button title="恢复视角" onClick={()=>reset.current()}><RotateCcw size={16}/></button><button title="网格" aria-pressed={grid} className={grid?'selected':''} onClick={()=>{gridToggle.current();setGrid(!grid);}}><Grid2X2 size={16}/></button><button title="线框" disabled={loading} aria-pressed={wire} className={wire?'selected':''} onClick={()=>{wireToggle.current();setWire(!wire);}}><Box size={16}/></button>
+      {document.fullscreenEnabled&&<button title={fullscreen?'退出全屏':'全屏'} onClick={toggleFullscreen}>
+        {fullscreen?<Minimize size={16}/>:<Maximize size={16}/>}
+      </button>}
+    </div>
+    {viewError&&<div className="view-error" role="alert">{viewError}</div>}
+
+    {loading&&<div className="scene-loading"><LoaderCircle className="spin" size={25}/><span>正在加载模型</span></div>}
     {error&&<div className="scene-loading error">{error}</div>}
     <div className="axis-key"><b className="axis-x">X</b><b className="axis-y">Y</b><b className="axis-z">Z</b></div>
   </div>;
