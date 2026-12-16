@@ -3,19 +3,18 @@ import Settings from './Settings';
 import {useAppearance} from './appearance';
 import {PanelLeft,Sun,Moon,Settings2} from 'lucide-react';
 import {lazy,Suspense,useEffect,useRef,useState} from 'react';
-import {Activity,ArrowDownToLine,ArrowLeft,ArrowUpRight,Check,ChevronDown,Code2,Copy,Cpu,FileCode2,FolderOpen,Gauge,GitBranch,HelpCircle,LoaderCircle,Pause,Play,Plus,Power,Radio,RotateCcw,Rocket,Save,SlidersHorizontal,Square,TestTube2,TriangleAlert,Wind,X,Zap} from 'lucide-react';
+import {Activity,ArrowDownToLine,ArrowLeft,ArrowUpRight,Check,ChevronDown,Code2,Copy,Cpu,FileCode2,FolderOpen,Gauge,HelpCircle,LoaderCircle,Pause,Play,Plus,Power,RotateCcw,Rocket,SlidersHorizontal,Square,TestTube2,TriangleAlert,Wind,X,Zap} from 'lucide-react';
 import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,CartesianGrid,Tooltip,ReferenceLine} from 'recharts';
-import CodeMirror from '@uiw/react-codemirror';
-import {cpp} from '@codemirror/lang-cpp';
 import Scene from './Scene';
 import Parameters from './Parameters';
 import Tuning from './Tuning';
 import RealDevice from './RealDevice';
-import FirmwareBuild from './FirmwareBuild';
+import IdeProject from './IdeProject';
 import type {TuningState} from './Tuning';
 import {chartSample} from './types';
 import type {Config,Frame,Project,Build,Summary,Sample} from './types';
 
+const ResearchLab=lazy(()=>import('./ResearchLab'));
 const FlightIde=lazy(()=>import('./FlightIde'));
 const statusName:Record<string,string>={ready:'就绪',starting:'准备中',running:'运行中',paused:'已暂停',completed:'已完成',failed:'未稳定',stopped:'已停止',error:'执行错误'};
 const fmt=(n:unknown,d=2)=>typeof n==='number'&&Number.isFinite(n)?n.toFixed(d):'—';
@@ -26,7 +25,7 @@ function Chart({points,mode='attitude',height=185,unit='°'}:{points:Sample[];mo
 }
 
 export default function App(){
- const [page,setPage]=useState('bench'),[connected,setConnected]=useState(false),[config,setConfig]=useState<Config|null>(null),[frame,setFrame]=useState<Frame|null>(null),[project,setProject]=useState<Project|null>(null),[build,setBuild]=useState<Build|null>(null),[buildCurrent,setBuildCurrent]=useState(false),[path,setPath]=useState(''),[points,setPoints]=useState<Sample[]>([]),[runs,setRuns]=useState<Summary[]>([]),[busy,setBusy]=useState(''),[notice,setNotice]=useState(''),[error,setError]=useState(''),[chartMode,setChartMode]=useState('attitude'),[sourceFile,setSourceFile]=useState('GimbalControl.h'),[source,setSource]=useState(''),[editable,setEditable]=useState(false),[fileFilter,setFileFilter]=useState(''),[showHelp,setShowHelp]=useState(false),[header,setHeader]=useState(''),[detail,setDetail]=useState<{summary:Summary;run:{config:Config;build:Build};telemetry:Sample[]}|null>(null);
+ const [page,setPage]=useState(location.hash==='#real'?'real':'bench'),[connected,setConnected]=useState(false),[config,setConfig]=useState<Config|null>(null),[frame,setFrame]=useState<Frame|null>(null),[project,setProject]=useState<Project|null>(null),[build,setBuild]=useState<Build|null>(null),[buildCurrent,setBuildCurrent]=useState(false),[points,setPoints]=useState<Sample[]>([]),[runs,setRuns]=useState<Summary[]>([]),[busy,setBusy]=useState(''),[notice,setNotice]=useState(''),[error,setError]=useState(''),[chartMode,setChartMode]=useState('attitude'),[showHelp,setShowHelp]=useState(false),[header,setHeader]=useState(''),[detail,setDetail]=useState<{summary:Summary;run:{config:Config;build:Build};telemetry:Sample[]}|null>(null);
  const settings=useRef<HTMLDialogElement>(null);
  const appearance=useAppearance();
  const {dark,prefs,change}=appearance;
@@ -43,7 +42,9 @@ export default function App(){
   window.addEventListener('keydown',shortcut,true);
   return ()=>window.removeEventListener('keydown',shortcut,true);
  },[]);
- const [ideFile,setIdeFile]=useState('');
+ const [replayRecord,setReplayRecord]=useState('');
+ const [manageProject,setManageProject]=useState(false);
+ const [projectSession,setProjectSession]=useState(0);
  const [ideBusy,setIdeBusy]=useState(false);
  const [collapsed,setCollapsed]=useState(()=>localStorage.getItem('studio.rail')==='compact');
  const [filter,setFilter]=useState(initialFilter);
@@ -54,46 +55,78 @@ export default function App(){
  const [tuning,setTuning]=useState<TuningState>({status:'ready',history:[]});
  const [realActive,setRealActive]=useState(false);
  const [sourceRevision,setSourceRevision]=useState(0);
- const [buildSeconds,setBuildSeconds]=useState(0);
- useEffect(()=>{if(busy!=='build'){setBuildSeconds(0);return;}const started=Date.now();const timer=setInterval(()=>setBuildSeconds(Math.floor((Date.now()-started)/1000)),1000);return()=>clearInterval(timer);},[busy]);
  const [version,setVersion]=useState(''),[bundledSil,setBundledSil]=useState(false);
  const [packagedFirmware,setPackagedFirmware]=useState<{path:string;version:string;simulation_project:string}|null>(null);
  const realFirmware=packagedFirmware&&project?.path===packagedFirmware.simulation_project?packagedFirmware:null;
  const fullSil=build?.adapter==='tvc-sil';
  const tuningAlive=['starting','running','stopping'].includes(tuning.status);
- const adapterDraft=useRef<string|null>(null);
  const alive=!!frame&&['running','paused','starting'].includes(frame.status);
  const locked=alive||tuningAlive;
  useEffect(()=>{let disposed=false;const poll=()=>api('/tuning/state').then(s=>{if(!disposed)setTuning(s);}).catch(()=>{});poll();const timer=setInterval(poll,1000);return()=>{disposed=true;clearInterval(timer);};},[]);
  const notify=(message:string)=>{setNotice(message);if(notifyTimer.current)clearTimeout(notifyTimer.current);notifyTimer.current=setTimeout(()=>setNotice(''),4000);};
+ const [launching,setLaunching]=useState(false);
+ useEffect(()=>{
+  if(!launching)return;
+  if(connected){
+   setLaunching(false);
+   notify('后台已连接');
+   return;
+  }
+  const timer=setTimeout(()=>{
+   setLaunching(false);
+   setError('仍未连接到后台。请重试或双击 TVC Studio.exe。');
+  },15000);
+  return ()=>clearTimeout(timer);
+ },[launching,connected]);
+ const startBackend=async()=>{
+  setError('');
+  setLaunching(true);
+  try{
+   const response=await fetch('http://127.0.0.1:18770/start',{method:'POST',signal:AbortSignal.timeout(4000)});
+   if(!response.ok)throw new Error();
+  }catch{
+   setLaunching(false);
+   setError('本地启动服务不可用，请双击 TVC Studio.exe。');
+  }
+ };
+ const startButton=<button className="button primary" disabled={launching} onClick={startBackend}>
+  <Power size={14}/>{launching?'正在启动…':'启动后台'}
+ </button>;
  const loadRuns=()=>api('/runs').then(setRuns).catch(e=>setError(String(e.message)));
- const setProjectState=(r:{project:Project;build:Build|null;build_current:boolean})=>{setProject(r.project);setPath(r.project.path);setBuild(r.build);
-  setSourceFile(name=>r.project.files.some(f=>f.path===name)?name:(r.project.files[0]?.path||''));setBuildCurrent(r.build_current);};
+ const setProjectState=(r:{project:Project;build:Build|null;build_current:boolean})=>{setProject(r.project);setBuild(r.build);
+  setBuildCurrent(r.build_current);};
  const studioTitle=version?'TVC Studio '+version:'TVC Studio';
  useEffect(()=>{document.title=studioTitle;},[studioTitle]);
  useEffect(()=>{
   let disposed=false,retry:ReturnType<typeof setTimeout>;
-  api('/bootstrap').then(r=>{if(disposed)return;setConfig(r.config);setFrame(r.frame);setVersion(r.version);setBundledSil(!!r.bundled_sil);setPackagedFirmware(r.packaged_firmware);setProjectState(r);setHeader(r.abi_header);loadRuns();}).catch(e=>setError(e.message));
-  const connect=()=>{if(disposed)return;const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.current=ws;ws.onopen=()=>setConnected(true);ws.onerror=()=>ws.close();ws.onclose=()=>{setConnected(false);if(!disposed)retry=setTimeout(connect,1500);};
+  let initialized=false;
+  const initialize=()=>api('/bootstrap').then(r=>{if(disposed)return;initialized=true;setConfig(r.config);setFrame(r.frame);setVersion(r.version);setBundledSil(!!r.bundled_sil);setPackagedFirmware(r.packaged_firmware);setProjectState(r);setHeader(r.abi_header);loadRuns();}).catch(e=>{if(!disposed)setError(e.message);});
+  let pending=initialize();
+  const connect=()=>{if(disposed)return;const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.current=ws;ws.onopen=async()=>{
+    if(disposed)return;
+    setConnected(true);
+    setError(previous=>previous==='Failed to fetch'?'':previous);
+    await pending;
+    if(!disposed&&!initialized)pending=initialize();
+   };ws.onerror=()=>ws.close();ws.onclose=()=>{if(disposed)return;setConnected(false);retry=setTimeout(connect,1500);};
    ws.onmessage=e=>{const f:Frame=JSON.parse(e.data);setFrame(f);const key=`${f.run_id}:${f.time}`;
     if(f.time>0&&key!==lastPoint.current){if(lastPoint.current.split(':')[0]!==f.run_id)setPoints([]);lastPoint.current=key;setPoints(old=>[...old,chartSample(f)].slice(-1000));}
     if(f.summary&&lastDone.current!==f.summary.id){lastDone.current=f.summary.id;loadRuns();}
    };};connect();return()=>{disposed=true;clearTimeout(retry);socket.current?.close();};
  },[]);
- useEffect(()=>{if(page!=='code'||!project||editable)return;let disposed=false;api('/project/source',{project:project.path,file:sourceFile}).then(r=>{if(!disposed)setSource(r.content);}).catch(()=>{if(!disposed)setSource('选择左侧文件查看工程源码。');});return()=>{disposed=true;};},[page,project,sourceFile,editable,sourceRevision]);
  const work=async(name:string,fn:()=>Promise<void>)=>{setBusy(name);setError('');try{await fn();}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy('');}};
- const scan=()=>work('scan',async()=>{const r=await api('/project/scan',{path});setProjectState(r);setEditable(false);setSourceFile(r.project.files.find((f:{path:string})=>f.path==='GimbalControl.h')?.path||r.project.files[0]?.path||'');notify('已读取工程源码');});
- const browseProject=()=>work('browse',async()=>{const selected=await api('/project/choose-folder',{path});if(!selected.path)return;const r=await api('/project/scan',{path:selected.path});setProjectState(r);setEditable(false);setSourceFile(r.project.files.find((f:{path:string})=>f.path==='GimbalControl.h')?.path||r.project.files[0]?.path||'');notify('已选择并读取工程目录');});
- const refreshSource=()=>work('refresh',async()=>{if(!project)return;const r=await api('/project/refresh',{path:project.path});setProjectState(r);setSourceRevision(v=>v+1);if(editable)setBuildCurrent(false);if(!editable&&!r.project.files.some((f:{path:string})=>f.path===sourceFile))setSourceFile(r.project.files[0]?.path||'');notify(editable?'工程信息已刷新，编辑中的草稿已保留。':'已重新读取磁盘源码并核对编译状态。');});
+ const refreshSource=()=>work('refresh',async()=>{
+  if(!project)return;
+  setProjectState(await api('/project/refresh',{path:project.path}));
+  setSourceRevision(v=>v+1);
+  notify('已刷新工程源码');
+ });
  const refreshRealSource=()=>realFirmware?work('refresh',async()=>{
   const r=await api('/bootstrap');
   setPackagedFirmware(r.packaged_firmware);setSourceRevision(v=>v+1);notify('已重新读取随包飞控源码。');
  }):refreshSource();
- const compile=(full=false)=>work('build',async()=>{let projectPath=project?.path;if(editable){const saved=await api('/adapter/save',{content:source});setProjectState(saved);projectPath=saved.project.path;}const r=await api(full?'/project/build-sil':'/project/build',{path:projectPath});setProjectState(r);setConfig(c=>c?{...c,neural_policy_id:null,...(full?{use_truth:false,control_law:'pid' as const}:{})}:c);notify(`编译完成 · ${r.build.files.length} 个源码文件已固定快照`);});
  const start=()=>work('run',async()=>{if(!config)return;await api('/simulation/start',config);setPoints([]);lastPoint.current='';});
  const action=(name:string)=>work('action',async()=>{await api('/simulation/action',{action:name});if(name==='disturb')notify('已施加 0.15 N·m、持续 150 ms 的机体系扰动力矩');});
- const template=()=>work('template',async()=>{const content=adapterDraft.current??(await api('/adapter/template')).content;setSource(content);adapterDraft.current=content;setSourceFile('sim_controller.cpp');setEditable(true);setBuildCurrent(false);setPage('code');});
- const saveAdapter=()=>work('save',async()=>{const r=await api('/adapter/save',{content:source});setProjectState(r);notify('已保存至本地适配器工程，可编译接入');});
  const openRun=(id:string)=>work('detail',async()=>{const r=await api('/runs/'+id);setDetail(r);setPage('results');});
  const gainPresets=useRef<Partial<Record<Config['control_law'],Pick<Config,'kp_x'|'ki_x'|'kd_x'|'kp_y'|'ki_y'|'kd_y'>>>>({});
  const switchControlLaw=(law:Config['control_law'])=>setConfig(c=>{
@@ -105,16 +138,17 @@ export default function App(){
  });
  const setNum=(key:keyof Config,value:number)=>setConfig(c=>c?{...c,[key]:value}:c);
  const numberField=(label:string,key:keyof Config,unit:string,step=.1,min?:number,max?:number)=><label className="number-field" key={key}><span>{label}</span><div><input aria-label={label} type="number" value={config?.[key] as number??0} step={step} min={min} max={max} onChange={e=>setNum(key,Number(e.target.value))}/><small>{unit}</small></div></label>;
- const filteredFiles=page==='code'?project?.files.filter(file=>file.path.toLowerCase().includes(fileFilter.trim().toLowerCase())):undefined;
  const state=frame?.status||'ready';
  const engineStatus=!connected?'引擎离线':state==='completed'&&frame?.summary?.settling_time_s===null?'未收敛':statusName[state]||state;
  const scenario=config?config.initial_x_deg===5&&config.initial_y_deg===0?'x':config.initial_x_deg===0&&config.initial_y_deg===5?'y':config.initial_x_deg===5&&config.initial_y_deg===5?'xy':config.initial_x_deg===0&&config.initial_y_deg===0?'zero':'custom':'x';
  function navigate(id:string){
   if(id==='settings'){settings.current?.showModal();return;}
   if(ideBusy)return;
-  if(id==='ide')setIdeFile('');
+  if(id==='project'){setManageProject(true);id='ide';}
+  if(id==='ide')setReplayRecord('');
   setPage(id);
   window.scrollTo(0,0);
+  if(id==='research')loadRuns();
   if(id==='results'){
    setDetail(null);
    loadRuns();
@@ -128,7 +162,7 @@ export default function App(){
    <nav aria-label="工作空间">{pages.map(({id,label,Icon})=>
     <button key={id} title={label} disabled={ideBusy} aria-label={label} aria-current={page===id?'page':undefined}
      className={page===id?'active':''} onClick={()=>navigate(id)}>
-     <Icon size={18}/>{label}<span>{id==='code'&&buildCurrent?<i className="tiny-dot"/>:id==='results'&&runs.length>0?runs.length:''}</span>
+     <Icon size={18}/>{label}<span>{id==='ide'&&buildCurrent?<i className="tiny-dot"/>:id==='results'&&runs.length>0?runs.length:''}</span>
     </button>)}</nav>
    <div className="sidebar-bottom">
     <button title="设置 Ctrl+," aria-label="设置" onClick={()=>settings.current?.showModal()}><Settings2 size={17}/>设置<span/></button>
@@ -139,12 +173,16 @@ export default function App(){
     setCollapsed(!collapsed);
    }}><PanelLeft size={17}/></button><FolderOpen size={15}/><span title={project?.path}>{project?.name||'本地工程'}</span></div><div className="topbar-right"><span className="engine-pill"><Cpu size={14}/>MuJoCo</span><span className={`state-pill ${connected?state:'offline'}`} role="status"><i/>{engineStatus}</span><button className="icon-button theme-toggle" title={dark?'切换浅色主题':'切换深色主题'} onClick={toggleTheme}>
     {dark?<Sun size={16}/>:<Moon size={16}/>}
-   </button><button className="icon-button shutdown" title="关闭本地引擎" disabled={locked||realActive||!connected||!!busy||ideBusy} onClick={()=>{if(window.confirm('关闭本地引擎？所有工作台页面将断开连接。')) work('shutdown',async()=>{await api('/shutdown',{});notify('引擎已关闭，双击 TVC Studio.exe 可重新启动');});}}><Power size={14}/></button></div></header>
+   </button>{!connected?startButton:<button className="icon-button shutdown" title="关闭本地引擎" disabled={locked||realActive||!connected||!!busy||ideBusy} onClick={()=>{if(window.confirm('关闭本地引擎？所有工作台页面将断开连接。')) work('shutdown',async()=>{await api('/shutdown',{});notify('引擎已关闭');});}}><Power size={14}/></button>}</div></header>
    <main className={page==='ide'?'ide-main':''}>
+    {page==='research'&&<Suspense fallback={<div className="panel">加载实验数据…</div>}><ResearchLab runs={runs}/></Suspense>}
+    {page==='ide'&&!project&&<section className="panel ide-loading">
+     <button className="button secondary" onClick={()=>setManageProject(true)}><FolderOpen size={16}/>打开工程</button>
+    </section>}
     {page==='ide'&&project&&config&&<Suspense fallback={<div className="panel ide-loading">正在加载编辑器…</div>}>
-     <FlightIde key={project.path} project={project} initialFile={ideFile} build={build} config={config} frame={frame}
+     <FlightIde initialReplay={replayRecord} key={projectSession+':'+project.path} project={project} build={build} config={config} frame={frame}
       points={points} runs={runs} dark={dark} prefs={prefs} change={change} connected={connected} locked={locked||!!busy} activeRun={alive}
-      api={api} Chart={Chart} action={action} manage={()=>navigate('code')} report={openRun} setBusy={setIdeBusy}
+      api={api} Chart={Chart} action={action} manage={()=>setManageProject(true)} report={openRun} setBusy={setIdeBusy}
       saved={updated=>{setProject(updated);setBuildCurrent(false);setSourceRevision(v=>v+1);}}
       compiled={(result,started)=>{
        setProjectState(result);
@@ -153,15 +191,15 @@ export default function App(){
        else setConfig(c=>c?{...c,neural_policy_id:null}:c);
       }}/>
     </Suspense>}
-    {page==='real'&&<RealDevice backendConnected={connected} onActivityChange={setRealActive} projectPath={realFirmware?.path??project?.path} projectFirmware={realFirmware?.version??project?.firmware} sourceRevision={sourceRevision} onRefreshSource={refreshRealSource} refreshing={busy==='refresh'}/>}
-    {page==='bench'&&<><div className="page-heading"><div><h1>仿真实验台</h1></div><div className="heading-actions"><button className="icon-button" title="清空曲线" disabled={alive||!points.length} onClick={()=>{setPoints([]);notify('曲线已清空；下次实验从初始条件重新开始');}}><RotateCcw size={16}/></button><button className="button secondary compact" disabled={!alive||!!busy} onClick={()=>action('stop')}><Square size={12}/>停止</button><button className="button primary" title={!connected?'等待引擎连接':!alive&&!buildCurrent?'请先在飞控工程中编译':undefined} disabled={!!busy||tuningAlive||!connected||state==='starting'||(!alive&&!buildCurrent)} onClick={()=>alive?action(state==='paused'?'resume':'pause'):start()}>{busy==='run'||state==='starting'?<LoaderCircle className="spin" size={16}/>:state==='running'?<Pause size={16}/>:<Play size={16}/>} {state==='starting'?'正在启动实验':state==='running'?'暂停实验':state==='paused'?'继续实验':'开始实验'}</button></div></div>
+    {page==='real'&&<RealDevice runs={runs} api={api} replay={id=>{setReplayRecord('dev:'+id);setPage('ide');}} backendConnected={connected} onActivityChange={setRealActive} projectPath={realFirmware?.path??project?.path} projectFirmware={realFirmware?.version??project?.firmware} sourceRevision={sourceRevision} onRefreshSource={refreshRealSource} refreshing={busy==='refresh'}/>}
+    {page==='bench'&&<><div className="page-heading"><div><h1>仿真实验台</h1></div><div className="heading-actions"><button className="icon-button" title="清空曲线" disabled={alive||!points.length} onClick={()=>{setPoints([]);notify('曲线已清空；下次实验从初始条件重新开始');}}><RotateCcw size={16}/></button><button className="button secondary compact" disabled={!alive||!!busy} onClick={()=>action('stop')}><Square size={12}/>停止</button><button className="button primary" title={!connected?'等待引擎连接':!alive&&!buildCurrent?'请先在飞控 IDE 中编译':undefined} disabled={!!busy||tuningAlive||!connected||state==='starting'||(!alive&&!buildCurrent)} onClick={()=>alive?action(state==='paused'?'resume':'pause'):start()}>{busy==='run'||state==='starting'?<LoaderCircle className="spin" size={16}/>:state==='running'?<Pause size={16}/>:<Play size={16}/>} {state==='starting'?'正在启动实验':state==='running'?'暂停实验':state==='paused'?'继续实验':'开始实验'}</button></div></div>
      <div className="workbench-grid"><div className="bench-main"><div className="metric-row"><div className="metric-card"><div><Activity size={14}/><span>箭体倾角</span></div><strong>{fmt(frame?.tilt??Math.hypot(frame?.x||0,frame?.y||0))}<em>°</em></strong><p>X <b>{fmt(frame?.x)}</b><i/>Y <b>{fmt(frame?.y)}</b></p></div><div className="metric-card"><div><Wind size={14}/><span>当前推力</span></div><strong>{fmt(frame?.thrust)}<em>N</em></strong><p>{frame?.rpm!==undefined&&<>转速 <b>{fmt(frame.rpm,0)} RPM</b><i/></>}油门 <b>{fmt(frame?.throttle,0)}%</b><span className="mini-meter"><i style={{width:`${frame?.throttle||0}%`}}/></span></p></div><div className="metric-card"><div><Gauge size={14}/><span>实验时间</span></div><strong>{fmt(frame?.time)}<em>s</em></strong><p>设定时长 <b>{config?.duration_s??'—'} s</b></p></div></div>
-      <section className="viewport panel"><Scene frame={frame}/>{frame?.message&&['starting','failed','error','completed','stopped'].includes(state)&&<div className={`run-message ${state==='completed'&&frame?.summary&&frame.summary.settling_time_s===null?'failed':state}`}><span>{state==='completed'&&frame?.summary?.settling_time_s!==null?<Check size={15}/>:<TriangleAlert size={15}/>} {state==='completed'&&frame.summary&&frame.summary.settling_time_s===null?'实验运行结束，但姿态未持续稳定在 ±2° 内。':frame.message}</span>{frame.run_id&&state!=='starting'&&<button onClick={()=>openRun(frame.run_id!)}>查看报告<ArrowUpRight size={13}/></button>}</div>}</section>
+      <section className="viewport panel"><Scene frame={frame} interactive={connected}/>{frame?.message&&['starting','failed','error','completed','stopped'].includes(state)&&<div className={`run-message ${state==='completed'&&frame?.summary&&frame.summary.settling_time_s===null?'failed':state}`}><span>{state==='completed'&&frame?.summary?.settling_time_s!==null?<Check size={15}/>:<TriangleAlert size={15}/>} {state==='completed'&&frame.summary&&frame.summary.settling_time_s===null?'实验运行结束，但姿态未持续稳定在 ±2° 内。':frame.message}</span>{frame.run_id&&state!=='starting'&&<button onClick={()=>openRun(frame.run_id!)}>查看报告<ArrowUpRight size={13}/></button>}</div>}</section>
       <section className="telemetry panel"><div className="panel-heading"><div className="tabs">{[['attitude','姿态响应'],['actuator','执行器'],['pid','PID 贡献']].map(([id,label])=><button key={id} className={chartMode===id?'active':''} onClick={()=>setChartMode(id)}>{label}</button>)}</div><div className="chart-legend"><span><i className="legend-x"/>{chartMode==='actuator'?'方位角':chartMode==='pid'?'X 轴':'X 方向'}</span>{chartMode!=='pid'&&<span><i className="legend-y"/>{chartMode==='actuator'?'俯仰偏转':'Y 方向'}</span>}{chartMode==='attitude'&&<small>虚线为估计值</small>}</div></div><Chart points={points} mode={chartMode} unit={chartMode==='pid'&&(frame?.control_law??config?.control_law)==='model'?'°/s²':'°'}/></section>
-     </div><aside className="inspector"><section className="controller-card panel"><div className="card-label"><Code2 size={15}/>控制器<button title="查看飞控工程" onClick={()=>setPage('code')}><ArrowUpRight size={16}/></button></div><h3 title={build?.scope||project?.scope}>{project?.firmware||project?.name||'尚未读取工程'}</h3><div className="build-line"><span className={buildCurrent?'success-text':'muted'}><i className={buildCurrent?'tiny-dot':'offline-dot'}/>{buildCurrent?'C++ 编译就绪':'待编译'}</span>{build&&<code>{build.fingerprint.slice(0,8)}</code>}{!buildCurrent&&<button className="project-link" onClick={()=>navigate('code')}>打开工程<ArrowUpRight size={14}/></button>}</div></section>
-      <section className="experiment-panel panel"><div className="card-label"><SlidersHorizontal size={15}/>实验设置<button title="打开模型参数" onClick={()=>setPage('parameters')}><ArrowUpRight size={16}/></button></div><fieldset disabled={locked||!config}><label className="select-field"><span>初始场景</span><div><select value={scenario} onChange={e=>{const values:Record<string,number[]>={x:[5,0],y:[0,5],xy:[5,5],zero:[0,0]};if(values[e.target.value])setConfig(c=>c?{...c,initial_x_deg:values[e.target.value][0],initial_y_deg:values[e.target.value][1]}:c);}}><option value="x">X 向初始偏转</option><option value="y">Y 向初始偏转</option><option value="xy">双轴初始偏转</option><option value="zero">竖直静置</option><option value="custom">自定义偏转</option></select><ChevronDown size={14}/></div></label><div className="field-grid">{numberField('X 轴初始角','initial_x_deg','°',1,-30,30)}{numberField('Y 轴初始角','initial_y_deg','°',1,-30,30)}</div>{numberField('实验时长','duration_s','s',1,1,180)}<div className="field-grid">{numberField('初始方位角','initial_azimuth_deg','°',1,0,360)}{numberField('初始俯仰角','initial_elevation_deg','°',1,85,185)}</div>
-       <div className="section-divider"/>{fullSil&&<p className="field-note">SIL · 舵机限速由固件决定</p>}<><label className="select-field"><span>飞控控制律</span><div><select aria-label="飞控控制律" value={config?.control_law??'pid'} onChange={e=>switchControlLaw(e.target.value as Config['control_law'])}><option value="pid">角度 PID</option><option value="model">模型换算（实验）</option></select></div></label>{config?.control_law==='model'&&<details className="context-help"><summary>模型换算说明</summary><p className="field-note">由当前模型估计重力配平与两轴控制效能，将 PID 的期望角加速度换算成推力纠偏方向，再解算舵角。P/I/D 的输出单位为 °/s²；目标角加速度上限可调整，舵机行程和限速仍单独限制。切换时自动载入本模式的起始增益，本页面切回时恢复之前编辑的增益。模型尚未实物标定。<button className="text-button" onClick={()=>setConfig(c=>c?{...c,kp_x:2.56,ki_x:.05,kd_x:2,kp_y:2.56,ki_y:.05,kd_y:2}:c)}>载入模型模式起始增益</button></p></details>}{config?.control_law==='model'&&(config.model_accel_limit_dps2===undefined?<p className="field-note">当前引擎尚未加载新的加速度上限设置；等待当前训练结束后重启引擎即可更新。</p>:numberField('目标角加速度上限','model_accel_limit_dps2','°/s²',1,3,300))}<div className="section-title">控制增益</div><div className="gain-grid"><span/><small>P</small><small>I</small><small>D</small>{(['x','y'] as const).map(axis=><ReactGain key={axis} axis={axis} config={config} setNum={setNum}/>)}</div><div className="field-grid">{numberField('最大修正','correction_limit_deg','°',1,1,50)}{!fullSil&&numberField('指令限速','slew_us','µs/次',1,1,100)}</div></>
-       <label className="select-field"><span>神经网络策略（仿真）</span><div><select aria-label="神经网络策略（仿真）" disabled={!fullSil||!buildCurrent} value={config?.neural_policy_id??''} onChange={e=>{const selected=neuralPolicies.find(p=>p.id===e.target.value);setConfig(c=>c?{...c,...selected?.config,neural_policy_id:selected?.id??null}:c);}}><option value="">PID 基线</option>{neuralPolicies.filter(p=>p.controller===build?.fingerprint).map(p=><option key={p.id} value={p.id}>{p.mode==='direct'?'纯网络':p.mode==='residual_tapered'?'PID＋网络补偿（近零渐退）':'PID＋网络补偿'} · {p.id}{p.recommended?'':'（实验）'}</option>)}</select></div>{config?.neural_policy_id&&<small>已载入训练时的控制参数和物理配置。</small>}{(!fullSil||!buildCurrent)&&<small>在飞控工程中接入完整飞控 SIL 后可选择策略。</small>}{fullSil&&buildCurrent&&!neuralPolicies.some(p=>p.controller===build?.fingerprint)&&<small>当前内核没有匹配的策略。</small>}</label>
+     </div><aside className="inspector"><section className="controller-card panel"><div className="card-label"><Code2 size={15}/>控制器<button title="打开飞控 IDE" onClick={()=>navigate('ide')}><ArrowUpRight size={16}/></button></div><h3 title={build?.scope||project?.scope}>{project?.firmware||project?.name||'尚未读取工程'}</h3><div className="build-line"><span className={buildCurrent?'success-text':'muted'}><i className={buildCurrent?'tiny-dot':'offline-dot'}/>{buildCurrent?(fullSil?'完整 .ino · 源码仿真':build?.adapter==='tvc'?'算法级仿真':'C++ 编译就绪'):'待编译'}</span>{build&&<code>{build.fingerprint.slice(0,8)}</code>}{!buildCurrent&&<button className="project-link" onClick={()=>navigate('project')}>打开工程<ArrowUpRight size={14}/></button>}</div></section>
+       <section className="experiment-panel panel"><div className="card-label"><SlidersHorizontal size={15}/>实验设置<button title="打开模型参数" onClick={()=>setPage('parameters')}><ArrowUpRight size={16}/></button></div><fieldset disabled={locked||!config}><label className="select-field"><span>初始场景</span><div><select value={scenario} onChange={e=>{const values:Record<string,number[]>={x:[5,0],y:[0,5],xy:[5,5],zero:[0,0]};if(values[e.target.value])setConfig(c=>c?{...c,initial_x_deg:values[e.target.value][0],initial_y_deg:values[e.target.value][1]}:c);}}><option value="x">X 向初始偏转</option><option value="y">Y 向初始偏转</option><option value="xy">双轴初始偏转</option><option value="zero">竖直静置</option><option value="custom">自定义偏转</option></select><ChevronDown size={14}/></div></label><div className="field-grid">{numberField('X 轴初始角','initial_x_deg','°',1,-30,30)}{numberField('Y 轴初始角','initial_y_deg','°',1,-30,30)}</div>{numberField('实验时长','duration_s','s',1,1,180)}{fullSil?<p className="field-note">完整固件解锁时舵机回到协议中位（方位 180°、俯仰 135°），模型与固件从同一位置起步。</p>:<div className="field-grid">{numberField('初始方位角','initial_azimuth_deg','°',1,0,360)}{numberField('初始俯仰角','initial_elevation_deg','°',1,85,185)}</div>}
+       <div className="section-divider"/>{fullSil&&<p className="field-note">SIL · 舵机限速由固件决定</p>}<><label className="select-field"><span>飞控控制律</span><div><select aria-label="飞控控制律" value={config?.control_law??'pid'} onChange={e=>switchControlLaw(e.target.value as Config['control_law'])}><option value="pid">角度 PID</option><option value="model">模型换算（实验）</option></select></div></label>{config?.control_law==='model'&&<details className="context-help"><summary>模型换算说明</summary><p className="field-note">由当前模型估计重力配平与两轴控制效能，将 PID 的期望角加速度换算成推力纠偏方向，再解算舵角。P/I/D 的输出单位为 °/s²；目标角加速度上限可调整，舵机行程和限速仍单独限制。切换时自动载入本模式的起始增益，本页面切回时恢复之前编辑的增益。模型尚未实物标定。<button className="text-button" onClick={()=>setConfig(c=>c?{...c,kp_x:2.56,ki_x:.05,kd_x:2,kp_y:2.56,ki_y:.05,kd_y:2}:c)}>载入模型模式起始增益</button></p></details>}{config?.control_law==='model'&&(config.model_accel_limit_dps2===undefined?<p className="field-note">当前引擎尚未加载新的加速度上限设置；等待当前训练结束后重启引擎即可更新。</p>:numberField('目标角加速度上限','model_accel_limit_dps2','°/s²',1,3,300))}<div className="section-title">控制增益</div><div className="gain-grid"><span/><small>P</small><small>I</small><small>D</small>{(['x','y'] as const).map(axis=><ReactGain key={axis} axis={axis} config={config} setNum={setNum}/>)}</div><div className="field-grid">{numberField('最大修正','correction_limit_deg','°',1,1,50)}{!fullSil&&numberField('指令限速','slew_us','µs/次',1,1,100)}</div>{fullSil&&config?.control_law==='pid'&&<div className="field-grid">{numberField('X 配平偏转','trim_x_deg','°',.1,-25,25)}{numberField('Y 配平偏转','trim_y_deg','°',.1,-25,25)}</div>}</>
+       <label className="select-field"><span>神经网络策略（仿真）</span><div><select aria-label="神经网络策略（仿真）" disabled={!fullSil||!buildCurrent} value={config?.neural_policy_id??''} onChange={e=>{const selected=neuralPolicies.find(p=>p.id===e.target.value);setConfig(c=>c?{...c,...selected?.config,neural_policy_id:selected?.id??null}:c);}}><option value="">PID 基线</option>{neuralPolicies.filter(p=>p.controller===build?.fingerprint).map(p=><option key={p.id} value={p.id}>{p.mode==='direct'?'纯网络':p.mode==='residual_tapered'?'PID＋网络补偿（近零渐退）':'PID＋网络补偿'} · {p.id}{p.recommended?'':'（实验）'}</option>)}</select></div>{config?.neural_policy_id&&<small>已载入训练时的控制参数和物理配置。</small>}{(!fullSil||!buildCurrent)&&<small>在飞控 IDE 中接入完整飞控 SIL 后可选择策略。</small>}{fullSil&&buildCurrent&&!neuralPolicies.some(p=>p.controller===build?.fingerprint)&&<small>当前内核没有匹配的策略。</small>}</label>
        {bundledSil&&(!fullSil||!buildCurrent||!neuralPolicies.some(p=>p.controller===build?.fingerprint))&&<button className="button secondary" type="button" disabled={!!busy} onClick={()=>work('build',async()=>{setProjectState(await api('/project/use-bundled-sil',{}));setConfig(c=>c?{...c,use_truth:false,neural_policy_id:null}:c);})}>使用随包仿真内核</button>}
        {fullSil&&<><label className="select-field"><span>油门控制</span><div><select value={config?.throttle_mode??'fixed'} onChange={e=>setConfig(c=>c?{...c,throttle_mode:e.target.value as Config['throttle_mode']}:c)}><option value="fixed">固定油门</option><option value="tilt_rate">倾角 + 角速度自动油门</option></select><ChevronDown size={14}/></div></label>{config?.throttle_mode==='tilt_rate'&&<><div className="field-grid">{numberField('倾角增益','throttle_tilt_gain','%/°',.01,0,5)}{numberField('角速度增益','throttle_rate_gain','%/(°/s)',.01,0,5)}{numberField('自动油门上限','throttle_max_pct','%',1,1,100)}{numberField('倾角死区','throttle_deadband_deg','°',1,0,30)}{numberField('油门变化速度','throttle_ramp_pct_s','%/s',1,1,100)}</div><p className="field-note">自动油门依据倾角和横向角速度计算。</p></>}</>}
        <label className="slider-field"><span>基准油门<b>{fmt(config?.throttle_pct,0)}<small>%</small></b></span><input aria-label="基准油门" type="range" min="0" max="100" value={config?.throttle_pct??0} onChange={e=>setNum('throttle_pct',Number(e.target.value))}/><div><small>0%</small><small>100%</small></div></label>
@@ -172,24 +210,27 @@ export default function App(){
      </aside></div>
     </>}
     {page==='parameters'&&config&&<Parameters config={config} onChange={setConfig} disabled={locked} onBack={()=>setPage('bench')} onSaved={()=>notify('模型参数已保存，将用于下一次实验')}/>}
-    {page==='tuning'&&config&&<Tuning config={config} state={tuning} disabled={alive} available={connected&&buildCurrent&&['tvc','tvc-sil'].includes(build?.adapter||'')} onState={setTuning} onApplied={(c,message)=>{setConfig(c);setPage('bench');notify(message||'候选 PID 已保存至仿真配置，可开始实验观察');}}/>}
-    {page==='code'&&<><div className="page-heading"><div><h1>飞控工程</h1></div><div className="heading-actions">
-      <button className="button primary" disabled={!!busy||!project||editable} onClick={()=>{setIdeFile(sourceFile);setPage('ide');}}><Code2 size={16}/>在 IDE 中编辑</button><button className="button secondary" onClick={refreshSource} disabled={!!busy||!project}>{busy==='refresh'?<LoaderCircle className="spin" size={15}/>:<RotateCcw size={15}/>}刷新飞控源码</button><button className="button secondary" onClick={template} disabled={!!busy||locked}><Plus size={15}/>自定义控制器</button><button className="button primary" onClick={()=>compile(false)} disabled={!!busy||locked||(!editable&&!project?.supported)}>{busy==='build'?<LoaderCircle className="spin" size={16}/>:<Cpu size={16}/>} {editable?'保存并编译仿真算法':'编译算法级适配器'}</button>{!editable&&project?.adapter==='tvc'&&<button className="button primary" onClick={()=>compile(true)} disabled={!!busy||locked}><Cpu size={16}/>编译真实飞控算法</button>}</div></div>
-     {busy==='build'&&<div className="build-progress" role="status"><LoaderCircle className="spin" size={15}/><span>正在编译飞控算法 · 已用 {buildSeconds} 秒</span><small>编译结束后显示结果；期间请勿关闭 Studio</small></div>}<section className="project-import panel"><div className="import-icon"><FolderOpen size={22}/></div><div className="import-copy"><b>本地飞控工程</b></div><input aria-label="飞控工程路径" value={path} onChange={e=>setPath(e.target.value)} placeholder="填写飞控工程文件夹路径"/><button className="button secondary" onClick={browseProject} disabled={!!busy||locked}><FolderOpen size={15}/>选择文件夹</button><button className="button secondary" onClick={scan} disabled={!!busy||locked}>{busy==='scan'?<LoaderCircle className="spin" size={15}/>:<FolderOpen size={15}/>}读取工程</button></section>
-     <div className="code-info-row"><span><GitBranch size={14}/>{project?.name}<small>{project?.file_count||0} 个源文件</small><small>{project?.firmware}</small></span><span className={buildCurrent?'success-text':'muted'}>{buildCurrent?<Check size={14}/>:<Radio size={14}/>} {buildCurrent?'已编译 · '+build?.fingerprint.slice(0,12):'源码改动后需重新编译'}{build&&<small>{build.seconds}s</small>}</span></div>
-     {!project?.supported&&<div className="info-banner"><HelpCircle size={17}/><div>工程源码已读取。此工程需要一个仿真适配器，将传感器输入和执行器输出接到控制循环。<button onClick={()=>setShowHelp(true)}>查看接口定义<ArrowUpRight size={13}/></button></div></div>}
-     <section className="code-workspace panel"><aside className="file-tree"><div className="tree-header">工程文件 <span>{filteredFiles?.length||0}</span></div><input aria-label="筛选源码文件" type="search" placeholder="筛选文件…" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/><div className="file-list">{filteredFiles?.length===0&&fileFilter.trim()&&<button onClick={()=>setFileFilter('')}>无匹配文件 · 清除筛选</button>}{filteredFiles?.map(f=><button key={f.path} className={!editable&&sourceFile===f.path?'active':''} onClick={()=>{setEditable(false);setSourceFile(f.path);}}><FileCode2 size={14}/><span title={f.path}>{f.path}</span></button>)}</div></aside><div className="editor-area"><div className="editor-tab"><span><FileCode2 size={14}/>{sourceFile}</span><small>{editable?'本地适配器 · 可编辑':'工程源文件 · 只读'}</small>{editable&&<button className="button secondary compact" onClick={saveAdapter} disabled={!!busy}><Save size={13}/>保存适配器</button>}</div><CodeMirror value={source} height="555px" theme={dark?'dark':'light'} extensions={[cpp()]} editable={editable} onChange={value=>{setSource(value);if(editable){adapterDraft.current=value;setBuildCurrent(false);}}} basicSetup={{foldGutter:true,highlightActiveLine:editable}}/><div className="editor-footer"><span>C++ / Arduino</span><span>{source.split('\n').length} 行 <i/> UTF-8</span></div></div></section>
-     <div className="code-bottom"><div><Cpu size={18}/><div><b>{build?.scope||'选择工程并编译'}</b><p>{fullSil?'原始完整 sketch 执行采集、校准、状态机与 PWM；外设和调度由宿主模型提供，尚不等于实物完全一致。':'算法级适配器只复用姿态估计与云台控制，不运行完整飞控流程。'}</p></div></div><button className="text-button" onClick={()=>setShowHelp(true)}>接入其他飞控代码<ArrowUpRight size={14}/></button></div>
-     <details className="context-help"><summary>SIL 编译说明</summary><p className="field-note">完整飞控 SIL 先使用下方 ESP32 固件编译生成的官方 sketch，再编译宿主运行层。SIL 不烧录设备；算法级适配器保留用于快速调参。</p></details><FirmwareBuild projectPath={project?.path} revision={sourceRevision}/>
-    </>}
+    {page==='tuning'&&config&&<Tuning config={config} fullSil={fullSil} state={tuning} disabled={alive} available={connected&&buildCurrent&&['tvc','tvc-sil'].includes(build?.adapter||'')} onState={setTuning} onApplied={(c,message)=>{setConfig(c);setPage('bench');notify(message||'候选 PID 已保存至仿真配置，可开始实验观察');}}/>}
     {page==='results'&&<><div className="page-heading"><div><h1>{detail?'实验报告':'测试记录'}</h1>{detail&&<p>{detail.summary.id}</p>}</div><div className="heading-actions">{detail?<><button className="button secondary" onClick={()=>setDetail(null)}><ArrowLeft size={15}/>全部记录</button><a className="button primary" href={`/api/runs/${detail.summary.id}/csv`}><ArrowDownToLine size={15}/>导出 CSV</a></>:<button className="button secondary" onClick={()=>setPage('bench')}><Plus size={15}/>开始新实验</button>}</div></div>
      {detail?<><div className="report-banner"><span className={`state-pill ${detail.summary.status}`}><i/>{statusName[detail.summary.status]}</span><p>{detail.summary.message}</p><code>{detail.summary.controller.slice(0,12)}</code></div><div className="report-metrics">{[['峰值倾角',detail.summary.peak_tilt_deg,'°'],['倾角 RMS',detail.summary.rms_tilt_deg,'°'],['末态倾角',detail.summary.final_tilt_deg,'°'],['进入 ±2° 并保持',detail.summary.settling_time_s,'s'],['输出受限占比',detail.summary.limited_pct,'%']].map(([name,value,unit])=><div className="metric-card" key={name as string}><span>{name as string}</span><strong>{fmt(value)}<em>{unit as string}</em></strong></div>)}</div><section className="panel report-chart"><div className="panel-heading"><h3>完整姿态响应</h3><small>{detail.summary.sample_count} 个采样点</small></div><Chart points={detail.telemetry} height={300}/></section><div className="report-bottom"><section className="panel"><h3>实验条件</h3><dl><dt>初始机体倾角</dt><dd>{detail.run.config.initial_x_deg}° / {detail.run.config.initial_y_deg}°</dd>{detail.summary.preparation?.release_servo_deg&&<><dt>启动阶段 / 实验起始舵角</dt><dd>{fmt(detail.summary.preparation.duration_s)} s · {fmt(detail.summary.preparation.release_servo_deg[0])}° / {fmt(detail.summary.preparation.release_servo_deg[1])}°</dd></>}<dt>飞控控制律</dt><dd>{detail.run.config.control_law==='model'?'模型换算（实验）':'角度 PID'}</dd>{detail.run.config.control_law==='model'&&<><dt>目标角加速度上限</dt><dd>{fmt(detail.run.config.model_accel_limit_dps2??15)} °/s²</dd></>}<dt>X 向 P / I / D</dt><dd>{detail.run.config.kp_x} / {detail.run.config.ki_x} / {detail.run.config.kd_x}</dd><dt>Y 向 P / I / D</dt><dd>{detail.run.config.kp_y} / {detail.run.config.ki_y} / {detail.run.config.kd_y}</dd><dt>最大推力 / 基准油门</dt><dd>{detail.run.config.max_thrust_n} N / {detail.run.config.throttle_pct}%</dd><dt>测量延迟 / 丢帧</dt><dd>{detail.run.config.latency_ms} ms / {detail.run.config.drop_pct}%</dd><dt>姿态输入</dt><dd>{detail.run.build.adapter==='custom'?'由自定义 C++ 控制器决定':detail.run.config.use_truth?'真实姿态':'原始 IMU 与 C++ 姿态估计'}</dd><dt>随机种子</dt><dd>{detail.summary.seed}</dd></dl></section><section className="panel"><h3>控制器溯源</h3><p>{detail.summary.scope}</p><code className="fingerprint">{detail.summary.controller}</code><div className="snapshot-files">{detail.run.build.files.map(f=><div key={f.file}><FileCode2 size={13}/><span>{f.file}</span><code>{f.sha256.slice(0,8)}</code></div>)}</div><p className="field-note">仿真记录 · 硬件参数为估算值</p></section></div></>:<section className="runs-table panel">{runs.length===0?<div className="empty-state"><TestTube2 size={36} strokeWidth={1}/><h3>暂无测试记录</h3><button className="button primary" onClick={()=>setPage('bench')}><Play size={14}/>前往实验台</button></div>:<HistoryTable runs={runs} filter={filter} change={setFilter} open={openRun} statusName={statusName} fmt={fmt}/> }</section>}
     </>}
    </main><footer className="statusbar"><span><i className={connected?'tiny-dot':'offline-dot'}/>{connected?'引擎已连接':'连接中断'}<i className="separator"/><span>物理 1000 Hz · 控制 100 Hz · IMU 200 Hz</span></span><span>{frame&&frame.time>0&&<>样本年龄 {fmt(frame.age_ms,1)} ms <i className="separator"/>实时倍率 {fmt(frame.rtf,2)}×<i className="separator"/></>}TVC Studio {version}</span></footer>
   </div>
+  {manageProject&&<IdeProject project={project} build={build} current={buildCurrent} revision={sourceRevision}
+   locked={locked||!!busy||ideBusy} api={api} close={()=>setManageProject(false)}
+   help={()=>{setManageProject(false);setShowHelp(true);}}
+   select={result=>{
+    setProjectState(result);
+    setReplayRecord('');
+    setProjectSession(n=>n+1);
+    setSourceRevision(n=>n+1);
+    setManageProject(false);
+    notify('已打开工程 · '+result.project.name);
+   }}/>}
   <Settings dialog={settings} {...appearance}/>
   {notice&&<div className="toast" role="status"><Check size={16}/>{notice}</div>}
-  {error&&<div className="modal-backdrop" onClick={()=>setError('')}><section className="dialog error-dialog" onClick={e=>e.stopPropagation()}><div className="dialog-heading"><h3><TriangleAlert size={19}/>操作未完成</h3><button onClick={()=>setError('')}><X size={18}/></button></div><pre>{error}</pre><button className="button secondary" onClick={()=>setError('')}>返回工作台</button></section></div>}
+  {error&&<div className="modal-backdrop" onClick={()=>setError('')}><section className="dialog error-dialog" onClick={e=>e.stopPropagation()}><div className="dialog-heading"><h3><TriangleAlert size={19}/>操作未完成</h3><button onClick={()=>setError('')}><X size={18}/></button></div><pre>{error==='Failed to fetch'&&!connected?'无法连接本地后台。':error}</pre>
+   {!connected&&startButton} <button className="button secondary" onClick={()=>setError('')}>返回工作台</button></section></div>}
   {showHelp&&<div className="modal-backdrop" onClick={()=>setShowHelp(false)}><section className="dialog help-dialog" onClick={e=>e.stopPropagation()}><div className="dialog-heading"><div><h2>控制器接入</h2></div><button onClick={()=>setShowHelp(false)}><X size={19}/></button></div><div className="help-steps"><div><b>01</b><p><strong>读取本地工程</strong>当前 TVC 工程直接编译原始 Attitude、HistoryAttitude 和 GimbalPid 头文件，原工程保持不变。</p></div><div><b>02</b><p><strong>其他飞控使用明确接口</strong>在工程根目录放置 sim_controller.cpp，实现下方四个函数。sim_sample 以 200 Hz 收到机体系 IMU，sim_step 以 100 Hz 输出 PWM 与油门。</p></div><div><b>03</b><p><strong>编译，再开始实验</strong>每次编译固定源码快照并生成指纹。源码变化后需重新编译；每次测试在独立进程中运行。</p></div></div><div className="api-heading"><span>sim_api.h · 接口 v1</span><button onClick={()=>{navigator.clipboard.writeText(header).then(()=>notify('接口定义已复制')).catch(()=>notify('复制失败，请选中接口定义手动复制'));}}><Copy size={14}/>复制</button></div><pre className="api-code">{header}</pre><p className="field-note">IMU 为机体系比力（g）与角速度（°/s）。理想 IMU 默认位于支点，位置可在参数中调整；尚未模拟 MPU6050 寄存器、网络和外设时序。提供真值输入用于基线控制器，原工程默认使用自身姿态估计。</p></section></div>}
  </div>;
 }

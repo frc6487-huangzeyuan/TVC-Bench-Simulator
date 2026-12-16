@@ -18,7 +18,13 @@ CASE_FIELDS = {'neural_policy_id', 'seed', 'realtime', 'duration_s', 'initial_x_
 
 
 def control_config(cfg):
-    return cfg.model_dump(mode='json', exclude=CASE_FIELDS)
+    data = cfg.model_dump(mode='json', exclude=CASE_FIELDS)
+    if not any(value is not None for value in (data.get('hardware_masses_g') or {}).values()):
+        data.pop('hardware_masses_g', None)
+    if not data.get('trim_x_deg') and not data.get('trim_y_deg'):
+        data.pop('trim_x_deg', None)
+        data.pop('trim_y_deg', None)
+    return data
 
 
 def observation(out, gyro, previous):

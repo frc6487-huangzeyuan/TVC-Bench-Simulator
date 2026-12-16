@@ -13,6 +13,7 @@ HOME=Path.home()
 INNO=Path(os.environ.get('TVC_ISCC',r'C:\Users\huang\Documents\ChatGPT\TVC\release-tools\Inno\ISCC.exe'))
 BASE=Path(sys.base_prefix)
 ARD=HOME/'AppData/Local/Arduino15'
+TAURI_EXE=Path(os.environ.get('TVC_TAURI_EXE',ROOT/'runtime/tauri/TVC Studio Tauri.exe'))
 def ignore(_dir,names):
     return {n for n in names if n in {'.git','__pycache__','.venv','node_modules','NetworkSecrets.h','inventory.yaml'} or n.endswith(('.pyc','.pdb','.ilk'))}
 def cp(src,dst):
@@ -74,10 +75,14 @@ def main():
     if CACHED_RUNTIME.is_dir():
         # 复用已准备的运行时。Python 依赖另装入 staging，避免改写以前的构建。
         def runtime_ignore(directory,names):
-            return ignore(directory,names)|({'site-packages'} if Path(directory)==CACHED_RUNTIME/'python/Lib' else set())
+            extra=set()
+            if Path(directory)==CACHED_RUNTIME and 'chromium' in names:extra.add('chromium')
+            if Path(directory)==CACHED_RUNTIME/'python/Lib' and 'site-packages' in names:extra.add('site-packages')
+            return ignore(directory,names)|extra
         shutil.copytree(CACHED_RUNTIME,RUNTIME,ignore=runtime_ignore,copy_function=os.link)
     else:
         prepare_runtime()
+    cp(TAURI_EXE,RUNTIME/'tauri/TVC Studio Tauri.exe')
     cp(ROOT/'.venv/Lib/site-packages',RUNTIME/'python/Lib/site-packages')
     source_zip=BUILD/f'TVC-Studio-{VERSION}-source.zip'
     if not args.installer_only:
@@ -100,13 +105,6 @@ def main():
 
 
 def prepare_runtime():
-    chromium=Path(os.environ.get('TVC_CHROMIUM_ZIP',r'C:\Users\huang\Documents\ChatGPT\TVC\release-tools\chromium-win.zip'))
-    if not chromium.is_file():raise RuntimeError(f'缺少 Chromium 官方构建：{chromium}')
-    with zipfile.ZipFile(chromium) as z:
-        for item in z.infolist():
-            if item.filename.endswith('/interactive_ui_tests.exe'):continue
-            z.extract(item,RUNTIME/'chromium')
-    cp(ROOT/'tools/CHROMIUM-LICENSE.txt',RUNTIME/'chromium/LICENSE.txt')
     cp(BASE,RUNTIME/'python')
     cp(Path(r'C:\msys64\ucrt64'),RUNTIME/'mingw')
     cp(HOME/'AppData/Local/Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe',RUNTIME/'arduino-cli.exe')

@@ -59,7 +59,11 @@ def build_firmware_sil(path,persist=True):
     generated=Path(fw['output_dir'])/'sketch'/(p.name+'.ino.cpp')
     if not generated.is_file():raise ValueError('未找到 Arduino 生成的 sketch，请重新编译 ESP32 固件。')
     original_sketch=generated.read_bytes()
-    host_sketch=without_legacy_preposition(generated.read_text(encoding='utf-8'))
+    # 当前工程原样使用 Arduino 的完整预处理输出，只有旧版才需要兼容转换。
+    legacy=b'startupPreposition' in original_sketch
+    host_sketch=without_legacy_preposition(generated.read_text(encoding='utf-8')).encode('utf-8') if legacy else original_sketch
+    gimbal_header=(p/'GimbalControl.h').read_text(encoding='utf-8-sig',errors='replace')
+    axis_mapping='swapped' if re.search(r'\bx\s*=\s*measuredY\b',gimbal_header) else 'aligned'
     bundled_json=ROOT/'runtime'/'arduino-user'/'libraries'/'ArduinoJson'/'src'
     json_root=bundled_json if bundled_json.is_dir() else Path(os.environ['USERPROFILE'])/'Documents/Arduino/libraries/ArduinoJson/src'
     if not (json_root/'ArduinoJson.h').is_file():raise ValueError('未找到固件使用的 ArduinoJson 头文件库。')
@@ -71,7 +75,7 @@ def build_firmware_sil(path,persist=True):
         if f.suffix not in {'.h','.hpp','.ino'} or f.name in {'NetworkSecrets.h','WebAssets.h'}:continue
         shutil.copy2(f,source/f.name)
         files.append({'file':f.name,'sha256':hashlib.sha256(f.read_bytes()).hexdigest()})
-    (source/'TVC_Electronics.ino.cpp').write_text(host_sketch,encoding='utf-8')
+    (source/'TVC_Electronics.ino.cpp').write_bytes(host_sketch)
     shutil.copytree(HOST,source/'host')
     # NetworkTransport.h 引用本地占位密码，不读取实际凭据内容。
     shutil.copy2(HOST/'NetworkSecrets.h',source/'NetworkSecrets.h')
@@ -92,7 +96,9 @@ def build_firmware_sil(path,persist=True):
     fingerprint=hashlib.sha256(json.dumps(fingerprint_data,sort_keys=True).encode()).hexdigest()
     build={'id':build_id,'dll':str(dll),'fingerprint':fingerprint,'files':files,'seconds':round(time.monotonic()-start,3),
            'compiled_at':time.strftime('%Y-%m-%d %H:%M:%S'),'adapter':'tvc-sil','project_path':str(p),'log':log,
-           'scope':'完整 sketch 软件在环：原始采集、校准和 PWM，电调按停止脉宽解锁',
+           'scope':'完整 .ino 源码仿真 · Arduino / FreeRTOS 虚拟外设'+('（旧版启动兼容）' if legacy else ''),
+           'sketch_mode':'legacy' if legacy else 'original',
+           'axis_mapping':axis_mapping,
            'firmware_build_id':fw['id'],'firmware_fingerprint':fw['fingerprint'],
            'generated_sha256':hashlib.sha256(original_sketch).hexdigest(),
            'startup':'esc_hold_only'}
@@ -162,7 +168,7 @@ class FirmwareSIL:
             reply=next((f for f in reversed(self.frames) if f['type']=='ack' and f['request_seq']==seq),None)
             if reply is not None:break
         self.events.append({'at_us':self.now,'command':cmd,'reply':reply})
-        if not reply or not reply['ok']:raise RuntimeError(f'真实飞控拒绝 {cmd}: '+str(reply and reply['reason']))
+        if not reply or not reply['ok']:raise RuntimeError(f'仿真固件拒绝 {cmd}: '+str(reply and reply['reason']))
         return reply
 
     def nvs(self):return json.loads(self.lib.sil_nvs())

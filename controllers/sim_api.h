@@ -6,15 +6,15 @@
 #define SIM_API extern "C"
 #endif
 struct SimConfig {
-  double kp[2], ki[2], kd[2];
-  double integral_limit, derivative_filter, correction_limit;
-  double sign[2], azimuth_zero, slew_us, max_gap_us, throttle_pct, use_truth;
+    double kp[2], ki[2], kd[2];
+    double integral_limit, derivative_filter, correction_limit;
+    double sign[2], azimuth_zero, slew_us, max_gap_us, throttle_pct, use_truth;
 };
 struct SimInput {
-  double time_us, dt, gyro_dps[3], accel_g[3], truth_rotation[9], sample_age_s;
+    double time_us, dt, gyro_dps[3], accel_g[3], truth_rotation[9], sample_age_s;
 };
 struct SimOutput {
-  double pwm_us[2], throttle_pct, estimated_lean_deg[2], pid[6], limited, status;
+    double pwm_us[2], throttle_pct, estimated_lean_deg[2], pid[6], limited, status;
 };
 SIM_API int sim_abi_version();
 SIM_API void sim_reset(const SimConfig* config);

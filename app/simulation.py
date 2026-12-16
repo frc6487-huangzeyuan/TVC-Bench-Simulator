@@ -9,6 +9,7 @@ from typing import Annotated,Literal
 
 ROOT=Path(__file__).resolve().parents[1]
 META=json.loads((ROOT/'reports/model_metadata.json').read_text(encoding='utf-8'))
+HARDWARE=json.loads((ROOT/'mjcf/hardware_masses.json').read_text(encoding='utf-8'))
 NAMES=['base','outer_frame','rocket_body','azimuth_stage','thrust_unit']
 
 class ThrustPoint(BaseModel):
@@ -31,6 +32,13 @@ class BodyOverride(BaseModel):
             raise ValueError('主惯量必须满足任意两项之和大于第三项。')
         return self
 
+class HardwareMasses(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    motor:float|None=Field(None,ge=1,le=5000,description='X2212 无刷电机本体质量（克）')
+    pitch_servo:float|None=Field(None,ge=1,le=5000,description='双轴俯仰舵机导入总成质量（克）')
+    azimuth_servo:float|None=Field(None,ge=1,le=5000,description='方位单轴舵机质量（克）')
+    cg_servo:float|None=Field(None,ge=1,le=5000,description='配重单轴舵机质量（克）')
+
 class Experiment(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
 
@@ -50,6 +58,7 @@ class Experiment(BaseModel):
     model_accel_limit_dps2:float=Field(20,ge=3,le=300)
     kp_x:float=Field(.6,ge=0,le=10);ki_x:float=Field(0,ge=0,le=2);kd_x:float=Field(.03,ge=0,le=2)
     kp_y:float=Field(.6,ge=0,le=10);ki_y:float=Field(0,ge=0,le=2);kd_y:float=Field(.03,ge=0,le=2)
+    trim_x_deg:float=Field(0,ge=-25,le=25);trim_y_deg:float=Field(0,ge=-25,le=25)
     correction_limit_deg:float=Field(15,ge=1,le=50)
     slew_us:float=Field(3,ge=1,le=100)
     throttle_pct:float=Field(55,ge=0,le=100)
@@ -71,6 +80,7 @@ class Experiment(BaseModel):
     max_rpm:float=Field(20000,ge=100,le=200000)
     thrust_curve:list[ThrustPoint]=Field(default_factory=lambda:[ThrustPoint(rpm=r,thrust_n=f) for r,f in [(0,0),(5000,.75),(10000,3),(15000,6.75),(20000,12)]],min_length=2,max_length=16)
     body_overrides:dict[Literal['outer_frame','rocket_body','azimuth_stage','thrust_unit'],BodyOverride]=Field(default_factory=dict)
+    hardware_masses_g:HardwareMasses=Field(default_factory=HardwareMasses)
     gyro_noise_dps:float=Field(.03,ge=0,le=5)
     accel_noise_g:float=Field(.003,ge=0,le=.2)
     latency_ms:float=Field(5,ge=0,le=300)
@@ -142,11 +152,58 @@ def load_native(dll,cfg,start_pwm=None):
         raise RuntimeError('此控制器未支持初始舵机位置。请重新编译 TVC 适配器，或使用 180° / 135° 中位。')
     return lib
 
+def _inertia_tensor(model,i):
+    axes=np.empty(9)
+    mujoco.mju_quat2Mat(axes,model.body_iquat[i])
+    axes=axes.reshape(3,3)
+    return axes@np.diag(model.body_inertia[i])@axes.T
+
+def _set_inertia_tensor(model,i,tensor):
+    values,axes=np.linalg.eigh(tensor)
+    if np.linalg.det(axes)<0:axes[:,0]*=-1
+    quaternion=np.empty(4)
+    mujoco.mju_mat2Quat(quaternion,axes.ravel())
+    model.body_iquat[i]=quaternion
+    model.body_inertia[i]=values
+
+def _shift(v):
+    return float(np.dot(v,v))*np.eye(3)-np.outer(v,v)
+
+def _apply_hardware_masses(model,overrides,mass_scale):
+    scales={}
+    configured=overrides.model_dump()
+    for group in HARDWARE['groups']:
+        grams=configured.get(group['key'])
+        if grams is not None and abs(grams/1000-group['default_mass_kg'])>1e-12:
+            scales[group['key']]=grams/1000/group['default_mass_kg']
+    for body in ['rocket_body','azimuth_stage','thrust_unit']:
+        changes=[]
+        for group in HARDWARE['groups']:
+            scale=scales.get(group['key'])
+            if scale is None:continue
+            for part in group['components']:
+                if part['body']!=body:continue
+                changes.append((np.asarray(part['com_m'],dtype=float),
+                                part['mass_kg']*(scale-1),
+                                scale*np.asarray(part['inertia_kg_m2'],dtype=float)))
+        i=model.body(body).id
+        mass=float(model.body_mass[i]);com=model.body_ipos[i].copy();inertia=_inertia_tensor(model,i)
+        if changes:
+            new_mass=mass+sum(change[1] for change in changes)
+            if new_mass<=0:raise ValueError('硬件零件质量替换后刚体质量必须大于零。')
+            new_com=(mass*com+sum(change[1]*change[0] for change in changes))/new_mass
+            new_inertia=inertia+mass*_shift(com-new_com)
+            for part_com,delta_mass,delta_inertia in changes:
+                new_inertia+=delta_mass*_shift(part_com-new_com)+delta_inertia
+            model.body_mass[i]=new_mass;model.body_ipos[i]=new_com
+            _set_inertia_tensor(model,i,new_inertia)
+        if mass_scale!=1:
+            model.body_mass[i]*=mass_scale;model.body_inertia[i]*=mass_scale
+
 def make_model(cfg):
     model=mujoco.MjModel.from_xml_path(str(ROOT/'mjcf/tvc_bench.xml'));data=mujoco.MjData(model)
     model.opt.timestep=.001;model.dof_damping[:2]=cfg.bearing_damping
-    for name in ['rocket_body','azimuth_stage','thrust_unit']:
-        i=model.body(name).id;model.body_mass[i]*=cfg.mass_scale;model.body_inertia[i]*=cfg.mass_scale
+    _apply_hardware_masses(model,cfg.hardware_masses_g,cfg.mass_scale)
     model.body_ipos[model.body('rocket_body').id]+=np.array(META['body_z_in_link'])*cfg.cg_offset_mm/1000
     site=model.site('body_reference').id
     model.site_pos[site]+=np.array(META['body_z_in_link'])*cfg.imu_height_mm/1000
@@ -220,10 +277,17 @@ def parameter_preview(cfg):
     com=sum(b['mass_kg']*np.array(b['com_world']) for b in bodies)/mass
     return {'bodies':bodies,'total_mass_kg':mass,'com_world':com.tolist(),
       'com_body_mm':(rotation.T@(com-origin)*1000).tolist(),
+      'hardware':[{'key':group['key'],'label':group['label'],'default_mass_g':group['default_mass_kg']*1000,
+                    'component_count':len(group['components']),
+                    'bodies':sorted({part['body'] for part in group['components']})}
+                   for group in HARDWARE['groups']],
       'frame':{'pose':poses(model,data),'thrust':0},
       'curve':[{'rpm':float(r),'thrust_n':thrust_at_rpm(cfg,r) if cfg.thrust_mode=='rpm_curve' else cfg.max_thrust_n*(r/cfg.max_rpm)**2} for r in np.linspace(0,cfg.max_rpm,81)]}
 
-def lean(r):return np.degrees([math.atan2(-r[2,0],r[2,2]),math.atan2(-r[2,1],r[2,2])])
+def lean_from_up(up):
+    return np.degrees([math.atan2(-up[0],up[2]),math.atan2(-up[1],up[2])])
+
+def lean(r):return lean_from_up(r[2])
 
 def idle_packet():
     m,d,_=make_model(Experiment(initial_x_deg=0))
@@ -233,6 +297,7 @@ def idle_packet():
 
 def write_csv(folder,history):
     columns={'pwm':['azimuth_pwm_us','elevation_pwm_us'],
+             'command_us':['azimuth_command_us','elevation_command_us'],
              'servo_deg':['azimuth_deg','elevation_deg'],
              'pid':['p_x','i_x','d_x','p_y','i_y','d_y'],
              'gyro':['gyro_x_dps','gyro_y_dps','gyro_z_dps'],
@@ -246,9 +311,9 @@ def write_csv(folder,history):
             if k in columns:row.update(zip(columns[k],v))
             elif k!='pose':row[k]=v
         rows.append(row)
+    fields=list(dict.fromkeys(key for row in rows for key in row)) or ['time']
     with (folder/'telemetry.csv').open('w',encoding='utf-8-sig',newline='') as f:
-        fields=list(rows[0]) if rows else ['time']
-        writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader();writer.writerows(rows)
+        writer=csv.DictWriter(f,fieldnames=fields,restval='');writer.writeheader();writer.writerows(rows)
 
 class PreparationStopped(Exception):pass
 
@@ -294,7 +359,7 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
             from .sil_plant import SILPlant
             if cfg.use_truth:raise ValueError('完整飞控 SIL 只接受原始 IMU 数据，不能使用真实姿态直通。')
             sil=SILPlant(build);preparation=sil.prepare(cfg,model,data,trim,outbox,commands,run_id)
-            prepared_pwm=sil.latest['pwm_us'][:2]
+            prepared_pwm=sil.command_us() or sil.latest.get('pwm_us',initial_pwm(cfg))[:2]
         else:lib=load_native(build['dll'],cfg,prepared_pwm)
         site=model.site('body_reference').id;thrust_body=model.body('thrust_unit').id
         thrust_site=model.site('thrust_point').id;rocket=model.body('rocket_body').id
@@ -308,12 +373,22 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
         fill_input(.005)
         if sil is None and lib.sim_sample(ct.byref(inp)):raise RuntimeError('姿态估计初始化失败，请检查控制器输入单位。')
         step_once=False;tick=0;force=0.;rpm=0.;paused=False;pause_wall=0.;start_wall=time.perf_counter();push_until=-1.;push=np.zeros(3)
+        drag=None
+        drag_jac=np.empty((3,model.nv))
         while data.time<cfg.duration_s-1e-9:
             while True:
                 try:cmd=commands.get_nowait()
                 except queue.Empty:break
                 if cmd['action']=='stop':reason='stopped';message='实验已停止';break
-                if cmd['action']=='pause' and not paused:paused=True;pause_wall=time.perf_counter()
+                if cmd['action']=='drag':
+                    if cmd['point'] is None:
+                        if drag and drag['owner']==cmd['owner']:drag=None
+                    elif cmd['first'] or (drag and drag['owner']==cmd['owner']):
+                        drag=cmd
+                        if cmd['first'] and paused:cmd['action']='resume'
+                if cmd['action']=='pause' and not paused:
+                    drag=None
+                    paused=True;pause_wall=time.perf_counter()
                 if cmd['action'] in ('resume','step') and paused:
                     start_wall+=time.perf_counter()-pause_wall
                     paused=False
@@ -337,6 +412,10 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                 samples+=1
             if sil is not None:
                 sil.tick();sil.output(out)
+                command_us=sil.command_us()
+                if command_us is not None:command_pwm=np.asarray(command_us,dtype=float)
+            else:
+                command_pwm=np.asarray(out.pwm_us,dtype=float)
             if sil is None and data.time-last_sample_t>2:raise RuntimeError('IMU 连续 2 秒无有效数据，已停止本次实验。')
             if sil is None and tick%10==0:
                 fill_input(.01)
@@ -347,7 +426,7 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                 if not (500<=out.pwm_us[0]<=2500 and 1130<=out.pwm_us[1]<=1870 and 0<=out.throttle_pct<=100):
                     raise RuntimeError('控制器输出超出舵机／油门范围，已停止实验。')
             if policy or action_mode:
-                base=np.array([*out.pwm_us,out.throttle_pct])
+                base=np.array([*command_pwm,out.throttle_pct])
                 if previous is None:previous=base.copy()
                 ready=(sil.latest['world_ready'] and sil.latest['servo_enabled'] and sil.latest['auto_enabled'] and
                        sil.latest['esc_armed'] and sil.latest['sample_age_us']<=50000)
@@ -361,13 +440,18 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                         previous,neural_limited=command(cfg,base,previous,action,active_mode,
                                                         sil.latest['firmware_config']['slew_us'], last_policy_frame['observation'])
                 if active_mode!='baseline' and ready:
-                    out.pwm_us[:]=previous[:2]
+                    command_pwm=np.asarray(previous[:2],dtype=float)
                     out.throttle_pct=previous[2]
                     out.limited=bool(out.limited) or neural_limited
                 elif not ready:
                     previous=base
-            target=np.array([(out.pwm_us[0]-1500)*math.pi/1000+trim,
-                             (out.pwm_us[1]-1500)*math.radians(270)/2000])
+            policy_override=bool((policy or action_mode) and active_mode!='baseline' and ready)
+            if sil is not None:
+                mapped=sil.model_target(trim,command_pwm if policy_override else None)
+                target=data.qpos[2:4].copy() if mapped is None else mapped
+            else:
+                target=np.array([(command_pwm[0]-1500)*math.pi/1000+trim,
+                                 (command_pwm[1]-1500)*math.radians(270)/2000])
             desired_rate=np.clip((target-data.qpos[2:4])/cfg.servo_tau_s,
                                  -math.radians(cfg.servo_speed_deg_s),math.radians(cfg.servo_speed_deg_s))
             data.qfrc_applied[:]=0
@@ -380,6 +464,16 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                 force+=(requested-force)*response
             thrust_dir=data.xmat[thrust_body].reshape(3,3)@META['thrust_direction_in_link']
             mujoco.mj_applyFT(model,data,force*thrust_dir,np.zeros(3),data.site_xpos[thrust_site],thrust_body,data.qfrc_applied)
+            # 鼠标和箭体抓取点之间的虚拟弹簧。位置单位 m，速度 m/s，力 N。
+            if drag and time.monotonic()-drag['sent']>.5:
+                drag=None
+            if drag:
+                point=drag['point']
+                grip=data.xpos[rocket]+data.xmat[rocket].reshape(3,3)@point['local']
+                mujoco.mj_jac(model,data,drag_jac,None,grip,rocket)
+                pull=60*(point['target']-grip)-8*(drag_jac@data.qvel)
+                pull/=max(1.,np.linalg.norm(pull)/5.)
+                data.qfrc_applied[:]+=drag_jac.T@pull
             if data.time<push_until:
                 mujoco.mj_applyFT(model,data,np.zeros(3),r@push,data.xpos[rocket],rocket,data.qfrc_applied)
             # 离线训练和对比可按时间施加机体系力矩；仍由同一 MuJoCo 模型计算。
@@ -405,7 +499,13 @@ def experiment_steps(config,build,run_id,outbox,commands,record=True,scheduled_d
                   'gyro':measured_gyro.tolist(),'accel':measured_accel.tolist(),
                   'samples':samples,'age_ms':(data.time-last_sample_t)*1000,
                   'rtf':data.time/max(elapsed,.001)}
-                if sil is not None:packet['firmware_state']=sil.latest.copy()
+                packet['command_us']=command_pwm.tolist()
+                if drag:packet['drag_force_n']=pull.tolist()
+                if sil is not None:
+                    packet['firmware_state']=sil.latest.copy()
+                    estimated_up=sil.estimated_model_up()
+                    if estimated_up is not None:
+                        packet['est_x'],packet['est_y']=lean_from_up(estimated_up)
                 history.append(packet.copy() if capture_pose else {k:v for k,v in packet.items() if k!='pose'});outbox.put(packet)
                 if step_once:
                     paused=True;step_once=False;pause_wall=time.perf_counter()
@@ -488,24 +588,57 @@ class SimulationManager:
                 else:self.latest|=p;self.done=True
         if self.process and self.process.pid is not None and not self.done:
             if not self.process.is_alive():
-                self.persist_crash(f'控制器进程异常退出（代码 {self.process.exitcode}）。')
+                # 子进程先写 summary/telemetry，再退出；后台轮询可能恰好错过队列中的 done 消息。
+                # 若完整结果已经落盘，就直接接管它，避免把成功实验误判为崩溃。
+                folder=ROOT/'runs'/self.run_id
+                saved=None
+                try:
+                    candidate=json.loads((folder/'summary.json').read_text(encoding='utf-8'))
+                    if candidate.get('id')==self.run_id and candidate.get('status') in ('completed','failed','stopped','error'):
+                        saved=candidate
+                except (OSError,ValueError,TypeError):pass
+                if saved is not None:
+                    try:
+                        disk=json.loads((folder/'telemetry.json').read_text(encoding='utf-8'))
+                        frames=[p for p in disk if p.get('kind')=='frame' and p.get('status') not in ('starting','ready')]
+                        if frames:self.capture=frames
+                    except (OSError,ValueError,TypeError):pass
+                    try:write_csv(folder,self.capture)
+                    except OSError:pass
+                    self.latest|={'kind':'done','run_id':self.run_id,'status':saved.get('status'),
+                                  'message':saved.get('message'),'summary':saved}
+                    self.done=True
+                else:
+                    try:self.persist_crash(f'控制器进程异常退出（代码 {self.process.exitcode}）。')
+                    except (OSError,ValueError) as exc:
+                        self.latest|={'kind':'done','status':'error','message':f'控制器进程异常退出，且结果写入失败：{exc}'};self.done=True
             elif self.latest['status']!='paused' and time.monotonic()-self.last_update>10:
-                self.process.terminate();self.process.join(2);self.persist_crash('控制器超过 10 秒无响应，已结束实验进程。')
+                self.process.terminate();self.process.join(2)
+                try:self.persist_crash('控制器超过 10 秒无响应，已结束实验进程。')
+                except (OSError,ValueError) as exc:
+                    self.latest|={'kind':'done','status':'error','message':f'控制器无响应，且结果写入失败：{exc}'};self.done=True
         return self.latest
     def persist_crash(self,message):
         folder=ROOT/'runs'/self.run_id;folder.mkdir(exist_ok=True)
+        frames=[p for p in self.capture if p.get('kind')=='frame' and p.get('status') not in ('starting','ready')]
+        if frames:self.capture=frames
         tilts=[p.get('tilt',0) for p in self.capture]
         summary={'id':self.run_id,'status':'error','message':message,'duration_s':self.latest.get('time',0),
           'sample_count':len(self.capture),'peak_tilt_deg':max(tilts) if tilts else None,
           'rms_tilt_deg':math.sqrt(sum(v*v for v in tilts)/len(tilts)) if tilts else None,
           'final_tilt_deg':tilts[-1] if tilts else None,'settling_time_s':None,
-          'limited_pct':100*sum(p['limited'] for p in self.capture)/len(self.capture) if self.capture else 0,
+          'limited_pct':100*sum(bool(p.get('limited')) for p in self.capture)/len(self.capture) if self.capture else 0,
           'created_at':time.strftime('%Y-%m-%d %H:%M:%S'),'controller':self.current_build['fingerprint'],
           'scope':self.current_build['scope'],'mass_calibrated':False,'seed':self.current_config['seed']}
         for name,value in [('summary',summary),('run',{'config':self.current_config,'build':self.current_build}),('telemetry',self.capture)]:
             (folder/(name+'.json')).write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
-        write_csv(folder,self.capture)
+        try:write_csv(folder,self.capture)
+        except (OSError,ValueError) as exc:summary['csv_error']=str(exc)
         self.latest|={'kind':'done','status':'error','message':message,'summary':summary};self.done=True
+    @synchronized
+    def drag(self,run_id,owner,point,first=False):
+        if self.run_id==run_id and not self.done:
+            self.commands.put(dict(action='drag',owner=owner,point=point,first=first,sent=time.monotonic()))
     @synchronized
     def command(self,action,**values):
         if self.process and self.process.is_alive():self.commands.put({'action':action,**values})

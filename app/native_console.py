@@ -8,6 +8,6 @@ def native_control(project=None):
     return (ASSETS/'native-control.mjs').read_text(encoding='utf-8')
 
 def console_asset(name):
-    if name not in ('protocol.mjs','preview.mjs'):
+    if name not in ('protocol.mjs','preview.mjs','reachable-settings.mjs'):
         raise ValueError('未找到控制资源。')
     return (ASSETS/name).read_text(encoding='utf-8')

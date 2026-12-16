@@ -545,6 +545,49 @@ function renderImu1(packet,isFresh){
 const pidInputs={'kp-x':'kp_x','ki-x':'ki_x','kd-x':'kd_x','kp-y':'kp_y','ki-y':'ki_y','kd-y':'kd_y','max-tilt':'max_tilt_deg','azimuth-zero':'azimuth_zero_deg','sign-x':'sign_x','sign-y':'sign_y'};
 function formatVector(values,digits){return Array.isArray(values)&&values.length===3?values.map(v=>Number.isFinite(v)?v.toFixed(digits):'—').join(' / '):'— / — / —';}
 function settingsFromPacket(p){const c=p?.control,pid=c?.pid;if(!pid?.x||!pid?.y)return null;return {kp_x:pid.x.kp,ki_x:pid.x.ki,kd_x:pid.x.kd,kp_y:pid.y.kp,ki_y:pid.y.ki,kd_y:pid.y.kd,max_tilt_deg:pid.output_limit_deg,azimuth_zero_deg:c.azimuth_zero_deg,sign_x:c.sign_x,sign_y:c.sign_y,trim_x_deg:pid.trim_x_deg,trim_y_deg:pid.trim_y_deg};}
+export async function configureTorque(settings){
+  if(!S.tele?.control?.thrust_torque?.reachable)throw Error('当前固件未提供实验控制入口，请更新到 2.5.25');
+  if(S.tele.operating_mode!=='ATTITUDE'||outputsActive())throw Error('请切换姿态模式并停止全部输出');
+  const r=(k,lo,hi)=>Number.isFinite(settings[k])&&settings[k]>=lo&&settings[k]<=hi;
+  if(!r('full_torque_nm',.000001,1000)||!r('base_pct',.000001,100)||!r('max_pct',settings.base_pct,100)||
+     !['x','y'].every(k=>r('kp_'+k,.000001,100)&&r('ki_'+k,0,100)&&r('kd_'+k,0,100)))throw Error('请填写有效的实测推力×力臂、油门范围和力矩 PID');
+  await operation('torque-config',async t=>{
+    const ack=await command('torque_config',{...settings,feedforward:S.tele.control.thrust_torque.feedforward},2000,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&Object.entries(settings).every(([k,v])=>
+      Math.abs(p.control?.thrust_torque?.[k]-v)<.001),2500,t);
+  });
+}
+export async function configureReachableTorque(settings){
+  if(!S.tele?.control?.thrust_torque?.reachable)throw Error('当前固件未提供实验控制入口，请更新到 2.5.25');
+  if(S.tele.operating_mode!=='ATTITUDE'||outputsActive())throw Error('请切换姿态模式并停止全部输出');
+  const {validateReachable}=await import('./reachable-settings.mjs');
+  const values=validateReachable(settings);
+  if(values.mode&&(!S.tele.control.thrust_torque.configured||values.disturbance_limit_nm>S.tele.control.thrust_torque.full_torque_nm))
+    throw Error('请先应用力矩参数，扰动限幅不能超过标定的满油门轴向力矩');
+  await operation('reachable-torque',async t=>{
+    const ack=await command('reachable_torque_config',values,2000,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&Object.entries(values).every(([k,v])=>
+      Math.abs(p.control?.thrust_torque?.reachable?.[k]-v)<.001),2500,t);
+  });
+}
+export async function startTorque(){return operation('torque',async t=>{
+  if(S.tele?.operating_mode!=='ATTITUDE'||!S.tele.control?.thrust_torque?.configured)throw Error('请先在姿态模式应用实测力矩参数');
+  if(S.tele.control?.cascade?.enabled)throw Error('请先关闭双环 PID，推力力矩模式使用独立力矩控制器');
+  if(outputsActive()||S.autoFanWanted||S.autoThrottleWanted)throw Error('请先停止全部输出并关闭其他自动油门');
+  S.heartbeat=true;
+  try{
+    await command('heartbeat',{},1800,t);check(t);
+    await command('auto_motor_enable',{},1800,t);check(t);
+    validateEscConfig(ESC);await command('esc_config',ESC,1800,t);check(t);
+    const arm=await command('esc_arm',{config_rev:S.rev,thrust_torque:true},1800,t);
+    await waitTelemetry(p=>{if(p.fault)throw Error(faultDescription(p));return p.epoch>=arm.epoch&&p.outputs.esc_armed&&p.control?.thrust_torque?.prepared;},23000,t);
+    const ack=await command('auto_enable',{thrust_torque:true},1800,t);
+    await waitTelemetry(p=>p.epoch>=ack.epoch&&p.control?.thrust_torque?.active,2500,t);
+  }catch(error){
+    if(t.generation===S.generation&&t.action===S.action)await command('stop').catch(()=>{});
+    throw error;
+  }
+});}
 export async function configurePhaseLead(enabled,zeroMs,poleMs){
   if(!S.tele?.control?.phase_lead)throw Error('当前固件未提供超前反馈，请更新到 2.5.23 或更新版本');
   const zero=Number(zeroMs),pole=Number(poleMs);

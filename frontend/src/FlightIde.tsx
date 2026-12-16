@@ -8,15 +8,16 @@ import type {Issue} from './ideLanguage';
 import IdeEditor from './IdeEditor';
 import type {Breakpoint,EditorHandle,Files,Target} from './IdeEditor';
 import Scene from './Scene';
+import IdeReplay from './IdeReplay';
 import IdeCompare,{type IdeRun} from './IdeCompare';
-import IdeConstants from './IdeConstants';
+import IdeConstants,{DebugValues} from './IdeConstants';
 import IdeGit from './IdeGit';
 import IdeDependencyTree from './IdeDependencyTree';
 import './ide.css';
 
 type Props={
  project:Project; build:Build|null; config:Config; frame:Frame|null; points:Sample[]; runs:Summary[];
- prefs:Preferences; change:Change; dark:boolean; connected:boolean; locked:boolean; activeRun:boolean; initialFile:string;
+ prefs:Preferences; change:Change; dark:boolean; connected:boolean; locked:boolean; activeRun:boolean; initialReplay:string;
  api:(path:string,body?:unknown)=>Promise<any>;
  compiled:(result:{project:Project;build:Build;build_current:boolean},started:boolean)=>void;
  saved:(project:Project)=>void; manage:()=>void; report:(id:string)=>void;
@@ -60,7 +61,8 @@ export default function FlightIde(props:Props){
  const [popup,setPopup]=useState<Window|null>(null);
  const [logFilter,setLogFilter]=useState('');
  const [scenario,setScenario]=useState('current');
- const [view,setView]=useState('simulation'),[compare,setCompare]=useState(false);
+ const [replay,setReplay]=useState({id:props.initialReplay});
+ const [view,setView]=useState(props.initialReplay?'replay':'simulation'),[compare,setCompare]=useState(false);
  const [snapshot,setSnapshot]=useState<Snapshot|null>(null);
  const [baseline,setBaseline]=useState<IdeRun|null>(null);
  const [test,setTest]=useState<IdeRun|null>(null);
@@ -69,10 +71,15 @@ export default function FlightIde(props:Props){
  const [breaks,setBreaks]=useState<Breakpoint[]>([]);
  const [watch,setWatch]=useState('');
  const [stop,setStop]=useState<DebugStop|null>(null);
+ const [sampling,setSampling]=useState(false);
+ const [sample,setSample]=useState<{current:DebugStop;previous?:DebugStop;count:number}>();
+ const last=sample?.current;
+ const previous=sample?.previous;
  const [restart,setRestart]=useState(false);
  const [debugging,setDebugging]=useState(false);
  const debuggerSocket=useRef<WebSocket|null>(null);
- const [mode,setMode]=useState(build?.adapter==='tvc-sil'?'sil':'quick');
+ const hasSketch=project.adapter==='tvc'&&project.files.some(file=>file.path===project.name+'.ino');
+ const [mode,setMode]=useState(hasSketch?'sil':'quick');
  const [duration,setDuration]=useState(String(config.duration_s)),[realtime,setRealtime]=useState(config.realtime);
  const [log,setLog]=useState('');
  const host=useRef<EditorHandle|null>(null),layout=useRef<HTMLDivElement>(null);
@@ -119,9 +126,9 @@ export default function FlightIde(props:Props){
   api('/runs/'+testId).then(result=>{if(!ignore)setTest(result);}).catch(e=>{if(!ignore)setError(message(e));});
   return ()=>{ignore=true;};
  },[testId,currentTest]);
- const remember=useRef(()=>{});
+ const remember=useRef<()=>boolean>(()=>true);
  remember.current=()=>{
-  if(!workspace)return;
+  if(!workspace)return true;
   const drafts:Record<string,Draft>={};
   for(const [name,source] of Object.entries(files)){
    if(source.text!==source.content)drafts[name]={version:source.conflict?'conflict':source.version,text:source.text};
@@ -130,7 +137,8 @@ export default function FlightIde(props:Props){
   if(position)positions.current[active]=position;
   try{
    localStorage.setItem(key,JSON.stringify({active,tabs,drafts,originals:Object.fromEntries(changed.current),positions:positions.current}));
-  }catch{setError('草稿存储空间不足，请保存文件后再离开。');}
+   return true;
+  }catch{setError('草稿存储空间不足，请保存文件后再离开。');return false;}
  };
  useEffect(()=>{
   let disposed=false;
@@ -145,7 +153,7 @@ export default function FlightIde(props:Props){
     source.conflict=!!draft&&draft.version!==source.version&&source.text!==source.content;
    }
    const names=Object.keys(data.files);
-   const selected=[!reload&&props.initialFile,state.active,'sim_controller.cpp','GimbalControl.h',names[0]].find(name=>name&&data.files[name]);
+   const selected=[state.active,'sim_controller.cpp','GimbalControl.h',names[0]].find(name=>name&&data.files[name]);
    if(!selected)throw new Error('当前工程没有可编辑的源文件。');
    const opened=new Set((state.tabs||[]).filter(name=>data.files[name]));
    for(const name of Object.keys(state.drafts||{}))if(data.files[name])opened.add(name);
@@ -238,7 +246,13 @@ export default function FlightIde(props:Props){
   setBreaks(existing?breaks.filter(item=>item!==existing):[...breaks,{file:name,line,condition:''}]);
   setRight(true);setView('debug');
  }
- function resumeDebug(command:string){
+ useEffect(()=>{
+  if(!sampling||!stop||!debugging)return;
+  const timer=window.setTimeout(()=>resumeDebug('continue',true),200);
+  return ()=>window.clearTimeout(timer);
+ },[sampling,stop,debugging]);
+ function resumeDebug(command:string,automatic=false){
+  if(!automatic)setSampling(false);
   if(debuggerSocket.current?.readyState!==WebSocket.OPEN)return;
   debuggerSocket.current.send(command);setStop(null);
   setStatus('GDB · 运行中');
@@ -248,7 +262,7 @@ export default function FlightIde(props:Props){
   void perform('准备调试',async()=>{
    await save(dirty);
    const ws=new WebSocket('ws://'+location.host+'/api/ide/debug');
-   debuggerSocket.current=ws;setStop(null);setDebugging(true);
+   debuggerSocket.current=ws;setStop(null);setSample(undefined);setDebugging(true);
    setCompare(false);setView('debug');setPanel('output');setStatus('GDB · 正在编译调试快照');setLog('');
    ws.onopen=()=>ws.send(JSON.stringify({
     project:project.path,versions:Object.fromEntries(Object.entries(files).map(([name,item])=>[name,item.version])),
@@ -257,13 +271,14 @@ export default function FlightIde(props:Props){
    }));
    ws.onmessage=event=>{
     const result=JSON.parse(event.data);
-    if(result.error){failure(result.error);return;}
+    if(result.error){setSampling(false);failure(result.error);return;}
     if(result.finished){setStatus('GDB · '+result.finished);return;}
+    setSample(old=>({current:result,previous:old?.current,count:(old?.count??0)+1}));
     setStop(result);setStatus('GDB · 已暂停');
     if(result.stack[0])host.current?.jump(result.stack[0]);
    };
    ws.onclose=event=>{
-    debuggerSocket.current=null;setDebugging(false);setStop(null);
+    debuggerSocket.current=null;setSampling(false);setDebugging(false);setStop(null);
     if(!event.wasClean)setError('调试连接已中断。');
    };
   });
@@ -289,7 +304,7 @@ export default function FlightIde(props:Props){
    if(fw.id!==job)throw new Error('编译任务已切换，请重试。');
   }
   if(fw.status!=='completed'||!fw.source_current)throw new Error([fw.message,fw.log].join('\n'));
-  setStatus('正在编译完整 SIL');
+  setStatus('正在编译完整 .ino 源码仿真');
  }
  function compile(run:boolean){
   if(!canBuild||!file||run&&!validDuration)return;
@@ -378,19 +393,20 @@ export default function FlightIde(props:Props){
   window.addEventListener('keydown',keydown,true);
   return ()=>window.removeEventListener('keydown',keydown,true);
  });
- if(!workspace||!file)return <section className="ide-loading panel">{error||status}<button className="button secondary" onClick={reloadFiles}>重试</button><button className="button secondary" onClick={props.manage}>飞控工程</button></section>;
+ if(!workspace||!file)return <section className="ide-loading panel">{error||status}<button className="button secondary" onClick={reloadFiles}>重试</button><button className="button secondary" onClick={props.manage}>打开工程</button></section>;
  const original=snapshot?.files[active]??file.content;
  const controller=build?.fingerprint.slice(0,8);
  const testPanel=(
     <aside className="ide-test panel">
      <div className="ide-section">
-      {['仿真','数据','测试','对比','调试'].map((title,index)=>{
-       const id=['simulation','data','tests','compare','debug'][index];
+      {['仿真','数据','测试','对比','回放','调试'].map((title,index)=>{
+       const id=['simulation','data','tests','compare','replay','debug'][index];
        return <button key={id} aria-pressed={view===id} onClick={()=>setView(id)}>{title}</button>;
       })}
-      <span className="ide-flex"/><small>{number(frame?.time)} s</small>
+      <span className="ide-flex"/>{view!=='replay'&&<small>{number(frame?.time)} s</small>}
      </div>
      <div className="ide-test-content">
+      <IdeReplay initial={replay} visible={view==='replay'} runs={runs} api={api} inspect={compareBuild}/>
       {view==='debug'&&<div className="ide-debug">
        <div className="ide-section"><strong>断点</strong><button disabled={debugging} onClick={()=>toggleBreakpoint(active,host.current?.position()?.lineNumber||1)}>切换断点 F9</button></div>
        {breaks.map(point=><div key={point.file+point.line} className="ide-bp">
@@ -400,6 +416,11 @@ export default function FlightIde(props:Props){
          onChange={e=>setBreaks(old=>old.map(item=>item===point?{...item,condition:e.target.value}:item))}/>
        </div>)}
        <label>监视表达式<input disabled={debugging} placeholder="多个变量用逗号分隔" value={watch} onChange={e=>setWatch(e.target.value)}/></label>
+       <div className="ide-section">
+        <button aria-pressed={sampling} onClick={()=>setSampling(enabled=>!enabled)}
+         title="每次命中断点后等待 200 毫秒再继续，会减慢仿真">{sampling?'停止连续采样':'连续采样'}</button>
+        <small role="status">{sampling?'断点自动继续 · 200 ms':debugging?(stop?'已暂停':'运行中'):'手动断点'}</small>
+       </div>
        {mode!=='quick'&&<p>源码调试需要切换至算法级仿真。</p>}
        {!debugging?<button className="button secondary" disabled={!canBuild||!breaks.length||!validDuration||mode!=='quick'} onClick={debug}><Bug size={14}/>启动源码调试</button>:
         <div className="ide-debug-actions">
@@ -410,11 +431,22 @@ export default function FlightIde(props:Props){
          <button disabled={!stop} onClick={()=>resumeDebug('runout')}>运行至结束</button>
          <button onClick={()=>{debuggerSocket.current?.close();setStatus('调试已停止');}}>结束调试</button>
         </div>}
-       {stop&&<>
-        <div className="ide-section">调用堆栈</div>
-        {stop.stack.map((entry,index)=><button key={index} onClick={()=>host.current?.jump(entry)}>{entry.name} · {entry.file}:{entry.line}</button>)}
-        <dl>{Object.entries(stop.watches).map(([name,value])=><div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
-        <div className="ide-section">参数与局部变量</div><pre>{stop.locals}</pre>
+       {sample&&last&&<>
+        <div className="ide-section">
+         <strong>{stop?'当前变量':debugging?'上次暂停快照':'调试结束 · 最后快照'}</strong>
+         <small>第 {sample.count} 次{last.stack[0]&&' · '+last.stack[0].file+':'+last.stack[0].line}</small>
+        </div>
+        <dl className="debug-values">{Object.entries(last.watches).map(([name,value])=>{
+         const before=previous?.watches[name];
+         const changed=before!==undefined&&value!==before;
+         return <div key={name}><dt>{name}</dt><dd className={changed?'debug-changed':''} title={changed?'上次值 '+before:undefined}>{value}</dd></div>;
+        })}</dl>
+        <div className="ide-section">参数与局部变量</div>
+        <DebugValues values={last.locals} previous={previous?.stack[0]?.name===last.stack[0]?.name?previous?.locals:undefined}/>
+        {stop&&<>
+         <div className="ide-section">调用堆栈</div>
+         {stop.stack.map((entry,index)=><button key={index} onClick={()=>host.current?.jump(entry)}>{entry.name} · {entry.file}:{entry.line}</button>)}
+        </>}
        </>}
       </div>}
       {view==='simulation'&&<Scene frame={frame}/>}
@@ -443,6 +475,7 @@ export default function FlightIde(props:Props){
        {runs.length===0&&<p>暂无测试记录</p>}
        {runs.map(run=><div key={run.id}>
         <button disabled={!!busy} onClick={()=>props.report(run.id)}>{run.created_at}<small>{run.controller.slice(0,8)} · RMS {number(run.rms_tilt_deg)}°</small></button>
+        <button onClick={()=>{setReplay({id:'sim:'+run.id});setView('replay');}}>回放</button>
         <button onClick={()=>void perform('读取记录',async()=>{setBaseline(await api('/runs/'+run.id));setView('compare');})}>设为基准</button>
        </div>)}
       </div>}
@@ -460,7 +493,7 @@ export default function FlightIde(props:Props){
        {build&&<button disabled={!!busy} onClick={()=>compareBuild(build.id)}><FileDiff size={15}/>对比当前编译快照</button>}
       </div>}
      </div>
-     {!debugging&&<div className="ide-actions">
+     {!debugging&&(view!=='replay'||activeRun)&&<div className="ide-actions">
       {frame?.summary&&!activeRun&&<button className="ide-result" title={frame.message} disabled={!!busy} onClick={()=>props.report(frame.summary!.id)}>
        {frame.status==='error'?'运行错误':frame.status==='stopped'?'已停止':frame.status==='failed'?'未稳定':frame.summary.settling_time_s===null?'未收敛':'已完成'} · RMS {number(frame.summary.rms_tilt_deg)}° <span>测试报告 ↗</span>
       </button>}
@@ -489,7 +522,7 @@ export default function FlightIde(props:Props){
   <div className="ide-toolbar">
    <h1>飞控 IDE</h1>
    <button title="文件树 Ctrl+B" aria-pressed={sidebar} onClick={()=>setSidebar(!sidebar)}><PanelLeft size={16}/></button>
-   <button title="工程管理" disabled={!!busy} onClick={props.manage}><FolderOpen size={16}/></button>
+   <button data-project-manager title="工程管理" disabled={!!busy||debugging} onClick={()=>{if(remember.current())props.manage();}}><FolderOpen size={16}/>工程</button>
    <button title="刷新磁盘文件并保留草稿" disabled={!!busy||debugging} onClick={reloadFiles}><RefreshCw size={15}/></button>
    <i/>
    <button title="保存 Ctrl+S" disabled={!!busy||debugging||!dirty.includes(active)} onClick={()=>saveFiles(false)}><Save size={16}/>保存</button>
@@ -500,7 +533,7 @@ export default function FlightIde(props:Props){
    <span className="ide-flex"/>
    <select aria-label="编译范围" value={mode} disabled={!!busy||activeRun||debugging} onChange={e=>setMode(e.target.value)}>
     <option value="quick">{project.adapter==='custom'?'C++ 接口':'算法级仿真'}</option>
-    {project.adapter==='tvc'&&<option value="sil">完整 SIL · 含固件编译</option>}
+    {hasSketch&&<option value="sil">完整 .ino · ESP32 源码仿真</option>}
    </select>
    <button className="ide-build" title="全部保存并编译 Ctrl+Shift+B" disabled={!canBuild} onClick={()=>compile(false)}>
     {busy?<LoaderCircle className="spin" size={15}/>:<Terminal size={15}/>}{busy||'编译'}
@@ -532,7 +565,7 @@ export default function FlightIde(props:Props){
       <button aria-pressed={panel==='issues'} onClick={()=>setPanel('issues')}>问题 {diagnostics.length}</button>
       <button aria-pressed={panel==='analysis'} onClick={()=>setPanel('analysis')}>固件分析</button>
       {panel==='analysis'&&<button disabled={analyzing} onClick={analyzeFirmware}>{analyzing?'分析中…':'开始分析'}</button>}
-      <button aria-pressed={panel==='constants'} onClick={()=>setPanel('constants')}>常量</button>
+      <button aria-pressed={panel==='constants'} onClick={()=>setPanel('constants')}>常量与变量</button>
       <button aria-pressed={panel==='git'} onClick={()=>setPanel('git')}>Git</button>
       <span className="ide-flex"/>
       {panel==='output'&&log&&<input className="ide-filter" aria-label="筛选日志" placeholder="筛选日志" type="search" value={logFilter} onChange={e=>setLogFilter(e.target.value)}/>}
@@ -567,10 +600,13 @@ export default function FlightIde(props:Props){
        </details>
       </>}
      </div>}
-     {panel==='constants'&&<div className="ide-log"><IdeConstants files={files} revision={rev} onJump={(name,line)=>{host.current?.jump({file:name,line});setCompare(false);}} onApply={(item,value)=>{
-      const source=files[item.file];if(!source||source.text.slice(item.start,item.end)!==item.value){setError('常量位置已变化，请重新选择。');setPanel('output');return;}
-      host.current?.update(item.file,source.text.slice(0,item.start)+value+source.text.slice(item.end));host.current?.jump({file:item.file,line:item.line});setCompare(false);
-     }}/></div>}
+     {panel==='constants'&&<IdeConstants active={active} files={files} revision={rev} readOnly={!!busy||debugging} onJump={(item,value)=>{
+      setCompare(false);
+      host.current?.selectSource(item.file,value?item.start:item.nameStart,value?item.value.length:item.name.length);
+     }} onApply={(item,value)=>{
+      const source=files[item.file];if(!source||source.text.slice(item.start,item.end)!==item.value){setError('声明位置已变化，请重新选择。');setPanel('output');return;}
+      host.current?.update(item.file,source.text.slice(0,item.start)+value+source.text.slice(item.end));host.current?.selectSource(item.file,item.start,value.length);setCompare(false);
+     }}/>}
      {panel==='git'&&<div className="ide-log"><IdeGit project={project.path} api={api} dirty={dirty.length}/></div>}
     </div>
    </section>

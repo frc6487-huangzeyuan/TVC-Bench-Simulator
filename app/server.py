@@ -47,6 +47,7 @@ FIELD_LABELS={'throttle_pct':'基准油门','max_thrust_n':'满油门推力','ma
  'accel_noise_g':'加速度噪声','latency_ms':'测量延迟','drop_pct':'丢帧率','imu_height_mm':'IMU 高度',
  'azimuth_trim_deg':'方位零位微调','initial_azimuth_deg':'方位初始角','initial_elevation_deg':'俯仰初始角',
  'thrust_curve':'推力曲线','thrust_mode':'推力模式','max_rpm':'最大转速','body_overrides':'刚体覆盖',
+ 'hardware_masses_g':'舵机与无刷电机质量','trim_x_deg':'X 配平偏转','trim_y_deg':'Y 配平偏转',
  'neural_policy_id':'神经网络策略','model_accel_limit_dps2':'角加速度上限'}
 
 def short_value(value):
@@ -447,6 +448,30 @@ def shutdown():
     if server is not None:server.should_exit=True
     return {'ok':True}
 
+class DragTarget(BaseModel):
+    local:tuple[float,float,float]
+    target:tuple[float,float,float]
+
+@app.websocket('/api/simulation/drag/{run_id}')
+async def drag_model(ws:WebSocket,run_id:str):
+    if not allowed_local_origin(ws):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    owner=id(ws)
+    first=True
+    try:
+        while True:
+            point=DragTarget.model_validate_json(await ws.receive_text())
+            if not all(-5 <= v <= 5 for v in (*point.local,*point.target)):
+                break
+            manager.drag(run_id,owner,point.model_dump(),first)
+            first=False
+    except (WebSocketDisconnect,ValueError):
+        pass
+    finally:
+        if not first:manager.drag(run_id,owner,None)
+
 @app.websocket('/ws')
 async def frames(ws:WebSocket):
     await ws.accept()
@@ -477,7 +502,7 @@ def csv_export(run_id:str):
 def device_console(asset:str):
     if asset=='native-control.mjs':
         text=wrap_error(lambda:native_control())
-    elif asset in ('protocol.mjs','preview.mjs'):
+    elif asset in ('protocol.mjs','preview.mjs','reachable-settings.mjs'):
         text=wrap_error(lambda:console_asset(asset))
     else:raise HTTPException(404,'未找到控制代码。')
     return Response(text,media_type='application/javascript',headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})

@@ -5,3 +5,7 @@ import './light.css';
 import './accent.css';
 import './settings.css';
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);
+
+if (import.meta.env.PROD && location.origin === 'http://127.0.0.1:18768' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/offline.js').catch(console.warn);
+}

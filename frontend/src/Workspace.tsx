@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react';
-import {Activity, ArrowDownToLine, ArrowUpRight, ChevronRight, SquareTerminal, Code2, Layers3, Radio, Search, SlidersHorizontal, TestTube2, X} from 'lucide-react';
+import {FlaskConical, Activity, ArrowDownToLine, ArrowUpRight, ChevronRight, SquareTerminal, Layers3, Radio, Search, SlidersHorizontal, TestTube2, X} from 'lucide-react';
 import type {Summary} from './types';
 
 export const pages = [
@@ -8,11 +8,11 @@ export const pages = [
  {id:'tuning', label:'PID 与飞控调参', Icon:Activity},
  {id:'real', label:'真实飞控', Icon:Radio},
  {id:'ide', label:'飞控 IDE', Icon:SquareTerminal},
- {id:'code', label:'飞控工程', Icon:Code2},
+ {id:'research', label:'科研实验', Icon:FlaskConical},
  {id:'results', label:'测试记录', Icon:TestTube2},
 ];
 
-type Destination = {label:string; page?:string; element?:HTMLElement};
+type Destination = {label:string; page?:string; element?:HTMLElement; action?:()=>void};
 
 function finderRank(label:string, query:string){
  const normalizedQuery = query.trim().replace(/\s+/g,' ').toLowerCase();
@@ -45,7 +45,9 @@ export function Finder({navigate, help}:{navigate:(id:string)=>void; help:()=>vo
   const fields = Array.from(document.querySelectorAll<HTMLElement>('main .number-field, main .adjust-control'))
    .map(element=>({element,label:element.querySelector('input')?.getAttribute('aria-label') || ''}))
    .filter(field=>field.label);
-  setItems([...sections, ...fields, ...pages.map(({label,id})=>({label,page:id})), {label:'设置',page:'settings'}, {label:'接入说明'}]);
+  const manager=document.querySelector<HTMLButtonElement>('.ide-toolbar [data-project-manager]');
+  const projects=manager?.disabled?[]:[{label:'飞控 IDE · 工程管理',page:'project',action:manager?()=>manager.click():undefined}];
+  setItems([...sections, ...fields, ...pages.map(({label,id})=>({label,page:id})), ...projects, {label:'设置',page:'settings'}, {label:'接入说明'}]);
   setQuery('');
   setSelected(0);
   dialog.current?.showModal();
@@ -74,6 +76,7 @@ export function Finder({navigate, help}:{navigate:(id:string)=>void; help:()=>vo
 
  function choose(item:Destination){
   dialog.current?.close();
+  if(item.action){requestAnimationFrame(item.action);return;}
   if(item.element){
    let parent = item.element.parentElement;
    while(parent){
@@ -101,7 +104,7 @@ export function Finder({navigate, help}:{navigate:(id:string)=>void; help:()=>vo
      onChange={event=>{setQuery(event.target.value);setSelected(0);}}
      onKeyDown={event=>{
       if(event.nativeEvent.isComposing || !matches.length) return;
-      if(event.key==='Enter') choose(matches[selected]);
+      if(event.key==='Enter'){event.preventDefault();choose(matches[selected]);}
       if(['ArrowUp','ArrowDown'].includes(event.key)){
        event.preventDefault();
        setSelected((selected+(event.key==='ArrowDown'?1:-1)+matches.length)%matches.length);

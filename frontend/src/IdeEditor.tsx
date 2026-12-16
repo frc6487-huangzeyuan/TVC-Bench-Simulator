@@ -10,6 +10,7 @@ export type Breakpoint={file:string;line:number;condition:string};
 export type Target={file:string;line?:number;column?:number};
 export type EditorHandle={
  jump:(target:Target)=>void;
+ selectSource:(file:string,start:number,length:number)=>void;
  update:(file:string,text:string)=>void;
  search:(all:boolean)=>void;
  position:()=>monaco.IPosition|null;
@@ -125,6 +126,16 @@ export default function IdeEditor(props:Props){
    setCursor(event.position);
   });
   host.current={jump,focused:()=>splitEditor.current?.hasTextFocus()?latest.current.split:selected,position:()=>instance.getPosition(),
+   selectSource(file,start,length){
+    jump({file});
+    const model=modelFor(file);
+    const from=model.getPositionAt(start);
+    const to=model.getPositionAt(start+length);
+    const range=new monaco.Range(from.lineNumber,from.column,to.lineNumber,to.column);
+    instance.setSelection(range);
+    instance.revealRangeInCenter(range);
+    requestAnimationFrame(()=>instance.focus());
+   },
    update(file,text){
     const model=modelFor(file);
     model.pushStackElement();

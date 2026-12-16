@@ -1,7 +1,7 @@
 """ESP32 固件离线编译；仅调用编译器，不操作串口或烧录。"""
 import hashlib,json,os,shutil,subprocess,threading,time,uuid
 from pathlib import Path
-from .compiler import ROOT,scan_project
+from .compiler import ROOT,build_environment,scan_project
 
 FQBN='esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi'
 BUILD_ROOT=(ROOT/'work'/'firmware-build' if (ROOT/'runtime'/'arduino-cli.exe').is_file() else Path(r'D:\Code\TVC-Build')/'studio-firmware')
@@ -74,7 +74,7 @@ class FirmwareBuilder:
         try:
             command=[cli,'compile','--verbose','--fqbn',FQBN,'--build-path',str(output),str(project)]
             with (output/'compile.log').open('wb') as log:
-                env=os.environ.copy()
+                env=build_environment(output)
                 if (ROOT/'runtime'/'arduino-cli.exe').is_file():
                     env['ARDUINO_DIRECTORIES_DATA']=str(ROOT/'runtime'/'arduino-data')
                     env['ARDUINO_DIRECTORIES_USER']=str(ROOT/'runtime'/'arduino-user')

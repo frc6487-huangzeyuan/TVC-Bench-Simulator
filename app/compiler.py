@@ -136,11 +136,15 @@ def build_project(path,persist=True,debug=False):
     return {'project':project,'build':build}
 
 
-def compiler_environment(folder):
-    # MinGW may be unable to create files in the inherited Windows Temp directory.
-    # Keep each compilation's intermediate files alongside its own build output.
-    temporary=folder/'temp';temporary.mkdir(parents=True,exist_ok=True)
+def build_environment(folder):
+    # MinGW 和打包的 Arduino 工具都需要可写的临时目录。
+    temporary=folder/'temp'
+    temporary.mkdir(parents=True,exist_ok=True)
     env=os.environ.copy()
+    env['TEMP']=env['TMP']=env['TMPDIR']=str(temporary.resolve())
+    return env
+
+def compiler_environment(folder):
+    env=build_environment(folder)
     env['PATH']=str(GXX.parent)+os.pathsep+env.get('PATH','')
-    env['TEMP']=env['TMP']=env['TMPDIR']=str(temporary)
     return env

@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {ArrowLeft,Check,ChevronRight,LoaderCircle,Plus,RotateCcw,Save,Scale,SlidersHorizontal,Trash2,Wind} from 'lucide-react';
 import {CartesianGrid,Line,LineChart,ReferenceLine,ResponsiveContainer,Tooltip,XAxis,YAxis} from 'recharts';
 import Scene from './Scene';
-import type {BodyName,BodyOverride,Config,ParameterPreview,ThrustPoint,Triple} from './types';
+import type {BodyName,BodyOverride,Config,HardwareMassKey,ParameterPreview,ThrustPoint,Triple} from './types';
 
 const names:Record<BodyName,string>={outer_frame:'轴承内框',rocket_body:'箭体',azimuth_stage:'方位机构',thrust_unit:'推力组件'};
 const f=(n:number,d=3)=>n.toLocaleString('en-US',{maximumFractionDigits:d});
@@ -55,7 +55,7 @@ export default function Parameters({config,onChange,disabled,onBack,onSaved}:{co
  const [preview,setPreview]=useState<ParameterPreview|null>(null),[baseline,setBaseline]=useState<ParameterPreview|null>(null),[selected,setSelected]=useState<BodyName>('rocket_body'),[error,setError]=useState(''),[saving,setSaving]=useState(false),[saved,setSaved]=useState(false),[pending,setPending]=useState(true);
  const [showInertia,setShowInertia]=useState(true);
  const modelConfig={...config,initial_x_deg:0,initial_y_deg:0};
- useEffect(()=>{let active=true;fetch('/api/parameters/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,initial_x_deg:0,initial_y_deg:0,mass_scale:1,cg_offset_mm:0,body_overrides:{}})}).then(async r=>{if(!r.ok)return;const data=await r.json();if(active)setBaseline(data);}).catch(()=>{});return()=>{active=false;};},[]);
+ useEffect(()=>{let active=true;fetch('/api/parameters/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,initial_x_deg:0,initial_y_deg:0,mass_scale:1,cg_offset_mm:0,body_overrides:{},hardware_masses_g:{}})}).then(async r=>{if(!r.ok)return;const data=await r.json();if(active)setBaseline(data);}).catch(()=>{});return()=>{active=false;};},[]);
  useEffect(()=>{
   const controller=new AbortController();setPending(true);setSaved(false);
   const timer=setTimeout(async()=>{try{const r=await fetch('/api/parameters/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(modelConfig),signal:controller.signal});const data=await r.json();if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:(data.detail?.[0]?.msg||'参数无效'));setPreview(data);setError('');}catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:String(e));}finally{if(!controller.signal.aborted)setPending(false);}},180);
@@ -64,6 +64,11 @@ export default function Parameters({config,onChange,disabled,onBack,onSaved}:{co
  const change=(c:Config)=>{setSaved(false);onChange(c);};
  const body=preview?.bodies.find(b=>b.name===selected),base=baseline?.bodies.find(b=>b.name===selected),override=config.body_overrides[selected]||{};
  const setBody=(value:Partial<BodyOverride>)=>change({...config,body_overrides:{...config.body_overrides,[selected]:{...override,...value}}});
+ const hardware=preview?.hardware||[],hardwareOverrides=config.hardware_masses_g||{};
+ const setHardware=(key:HardwareMassKey,value:number|null)=>{
+  const next={...hardwareOverrides};if(value===null)delete next[key];else next[key]=value;
+  change({...config,hardware_masses_g:next});
+ };
  const inertia=override.inertia_kg_m2||body?.inertia_kg_m2;
  const servo=Array.from({length:151},(_,i)=>{let a=0;for(let n=0;n<i;n++)a+=Math.max(-config.servo_speed_deg_s,Math.min(config.servo_speed_deg_s,(60-a)/config.servo_tau_s))*.01;return {time:i*.01,angle:a,target:60};});
  const save=async()=>{setSaving(true);try{const r=await fetch('/api/parameters/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});const data=await r.json();if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:'参数保存失败');setSaved(true);onSaved();}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setSaving(false);}};
@@ -75,6 +80,12 @@ export default function Parameters({config,onChange,disabled,onBack,onSaved}:{co
     <p className="parameter-footnote">控制器 PWM 限速对应方位 ≤ {f(config.slew_us*18,1)}°/s、俯仰 ≤ {f(config.slew_us*13.5,1)}°/s。图示未计限速与负载。</p>
    </section>
    <section className="parameter-card panel"><div className="parameter-title"><div><Scale size={17}/><h2>质量、惯量与重心</h2></div></div>
+    <div className="parameter-subtitle">舵机与无刷电机质量 <small>g · CAD 估算可改为称重值</small></div>
+    <p className="parameter-help">当前模型对 X2212 无刷电机本体和双轴舵机导入零件只按 CAD 默认密度估算。填写某个硬件的实测质量后，仿真保留其安装位置，重算所在刚体的质心、惯量及云台运动时的反作用；未填写项继续使用 CAD 估算值。</p>
+    <div className="parameter-grid">{hardware.map(item=><Adjust key={item.key} label={`${item.label}质量`} value={Number((hardwareOverrides[item.key]??item.default_mass_g).toFixed(2))} unit="g" min={1} max={5000} step={.01} onChange={v=>setHardware(item.key,v)}/>)}</div>
+    <div className="preset-row"><span>未修改的项显示 CAD 估算值；可直接输入实测克数</span><button onClick={()=>change({...config,hardware_masses_g:{}})}><RotateCcw size={13}/>全部恢复 CAD 估算</button></div>
+    <p className="parameter-footnote">双轴舵机是分布在方位机构和推力组件上的导入总成，修改其总质量会按原 CAD 比例缩放各导入零件的质量和惯量。</p>
+    <div className="section-divider"/>
     <div className="body-selector">{(Object.keys(names) as BodyName[]).map(name=><button key={name} className={selected===name?'active':''} onClick={()=>setSelected(name)}>{names[name]}</button>)}</div>
     {body&&<><div className="body-summary"><span>{names[selected]}<small>{selected}</small></span><button className="text-button" onClick={()=>{const next={...config.body_overrides};delete next[selected];change({...config,body_overrides:next});}}><RotateCcw size={13}/>恢复该刚体</button></div>
      <Adjust label={`${names[selected]}质量`} value={override.mass_kg??body.mass_kg} unit="kg" min={.001} max={Math.max(10,(base?.mass_kg||1)*5)} step={.001} onChange={v=>setBody({mass_kg:v})}/>

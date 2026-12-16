@@ -89,9 +89,23 @@ SIL_API const char* sil_observe(){static std::string result;JsonDocument d;
  d["control_source"]=controlSource;d["calibrated"]=calibrated;d["servo_enabled"]=servoEnabled;d["esc_armed"]=escArmed;d["esc_arming"]=escArming;d["auto_enabled"]=autoEnabled;d["heartbeat_warning"]=heartbeatWarning;d["control_owner"]=controlOwner;d["bad_frames"]=badFrames;
  d["samples1"]=primaryImu.count;d["samples2"]=imu2Monitor.samples;d["sample_age_us"]=sil::now-imu.t;
  auto pwm=d["pwm_us"].to<JsonArray>();for(int ch=0;ch<3;++ch)pwm.add(sil::attached[ch]?double(sil::duty[ch])*1e6/(double(1u<<sil::bits[ch])*sil::hz[ch]):0.);
+ // pwm_us 是 LEDC 量化后的实物输出；下面保留固件交给舵机层的逻辑舵角。
+ auto command=d["servo_command_us"].to<JsonArray>();
+ for(int ch=0;ch<2;++ch)command.add(servoEnabled?servoActual[ch]:0);
+ // 模型把真实舵机角度还原成喷口转角时需要固件当前的舵机中位和反向设置。
+ auto center=d["servo_center_us"].to<JsonArray>();
+ auto direction=d["servo_direction"].to<JsonArray>();
+ for(int ch=0;ch<2;++ch){center.add(servoCenterUs[ch]);direction.add(servoCalibration.direction(ch));}
  auto est=d["lean_deg"].to<JsonArray>();est.add(autoErrorPitch);est.add(autoErrorRoll);
+ // 单独导出估计姿态的重力方向，实验台可用与 MuJoCo 真值相同的轴序绘图。
+ const auto rotation=controlAttitude.rotation();
+ auto up=d["estimated_up"].to<JsonArray>();
+ for(int i=0;i<3;++i)up.add(rotation.m[2][i]);
  auto p=d["pid"].to<JsonArray>();for(const auto*axis:{&automaticPid.x(),&automaticPid.y()}){const auto&t=axis->terms();p.add(t.p);p.add(t.i);p.add(t.d);}
  d["limited"]=automaticPid.limited();d["model_enabled"]=automaticPid.config().model.enabled;
  auto cfg=d["firmware_config"].to<JsonObject>();const auto&c=automaticPid.config();
  cfg["kp_x"]=c.x.kp;cfg["ki_x"]=c.x.ki;cfg["kd_x"]=c.x.kd;cfg["kp_y"]=c.y.kp;cfg["ki_y"]=c.y.ki;cfg["kd_y"]=c.y.kd;cfg["correction_limit_deg"]=c.limit;cfg["slew_us"]=SERVO_SLEW_US_PER_TICK;
  result.clear();serializeJson(d,result);return result.c_str();}
+SIL_API int sil_servo_output_us(int channel,int commandUs){
+ return channel==0 || channel==1 ? servoOutputUs(channel,commandUs) : commandUs;
+}

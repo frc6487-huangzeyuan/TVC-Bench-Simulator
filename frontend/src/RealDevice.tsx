@@ -3,10 +3,16 @@ import {Activity,Download,Square,Usb,Wifi} from 'lucide-react';
 import {CartesianGrid,Line,LineChart,ReferenceLine,ResponsiveContainer,Tooltip,XAxis,YAxis} from 'recharts';
 import './real-device.css';
 import FirmwareBuild from './FirmwareBuild';
+import ReachableTorquePanel from './ReachableTorquePanel';
 import Scene from './Scene';
+import {reading,traceChannel} from './deviceTrace';
 import {deviceFrame,deviceServoAngles,deviceTilt} from './devicePose';
 import type {DeviceModelBody} from './devicePose';
 
+import IdeReplay from './IdeReplay';
+import type {Summary} from './types';
+
+const liveReplay={id:'live'};
 type Engine=Record<string,(...args:any[])=>any>;
 type Packet={v:number;type:string;seq:number;t_us:number;boot:string;firmware:string;state:string;fault:string;warning?:string;calibrating:boolean;operating_mode:string;
  control_imu?:any;imus?:any[];imu2?:any;control?:any;outputs?:any;world?:any;config_rev?:number};
@@ -38,7 +44,7 @@ const cascadeFields:[string,string,number,number][]=[
  ['integral_limit_deg','内环积分限幅 / °',0,15],
 ];
 
-export default function RealDevice({backendConnected,onActivityChange,projectPath,projectFirmware,sourceRevision,onRefreshSource,refreshing}:{backendConnected:boolean;onActivityChange:(active:boolean)=>void;projectPath?:string;projectFirmware?:string;sourceRevision:number;onRefreshSource:()=>void;refreshing:boolean}){
+export default function RealDevice({runs,api,replay,backendConnected,onActivityChange,projectPath,projectFirmware,sourceRevision,onRefreshSource,refreshing}:{runs:Summary[];api:(path:string)=>Promise<any>;replay:(id:string)=>void;backendConnected:boolean;onActivityChange:(active:boolean)=>void;projectPath?:string;projectFirmware?:string;sourceRevision:number;onRefreshSource:()=>void;refreshing:boolean}){
  const engine=useRef<Engine|null>(null),socket=useRef<WebSocket|null>(null),liveRef=useRef<Live|null>(null),recordId=useRef(''),trendKey=useRef('');
  const [model,setModel]=useState<DeviceModelBody[]|null>(null),[modelError,setModelError]=useState('');
  const [snap,setSnap]=useState<Snapshot|null>(null),[live,setLive]=useState<Live|null>(null),[now,setNow]=useState(performance.now()),[points,setPoints]=useState<Point[]>([]);
@@ -48,6 +54,7 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
  const [thrustModeWanted,setThrustModeWanted]=useState<'EXHAUST'|'INTAKE'>('EXHAUST'),[thrustDirty,setThrustDirty]=useState(false);
  const [leadEnabled,setLeadEnabled]=useState(false),[leadZero,setLeadZero]=useState(80),[leadPole,setLeadPole]=useState(40),[leadDirty,setLeadDirty]=useState(false);
  const [cascadeEnabled,setCascadeEnabled]=useState(false),[cascadeValues,setCascadeValues]=useState(cascadeDefaults),[cascadeDirty,setCascadeDirty]=useState(false);
+ const cascadeDirtyRef=useRef(false);
  const cgPressed=useRef(false);
  const [pidDirty,setPidDirty]=useState(false),[pidValues,setPidValues]=useState<Record<string,number>>({'kp-x':.6,'ki-x':0,'kd-x':.12,'kp-y':.6,'ki-y':0,'kd-y':.12,'max-tilt':15,'azimuth-zero':180,'sign-x':1,'sign-y':-1});
  const refresh=()=>request('/records').then(setRecords).catch(e=>setError(e.message));
@@ -60,13 +67,16 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
   return()=>abort.abort();
  },[]);
  useEffect(()=>{let disposed=false;void refresh();const timer=setInterval(()=>setNow(performance.now()),500);
+  const observer=window.BroadcastChannel?new BroadcastChannel(traceChannel):null;
   const onState=(e:Event)=>setSnap((e as CustomEvent<Snapshot>).detail);
   const onNotice=(e:Event)=>{const n=(e as CustomEvent<{message:string;type:string}>).detail;if(n.type==='error')setError(n.message);else setNotice(n.message);};
-  const onDisconnected=()=>{liveRef.current=null;setLive(null);setPoints([]);trendKey.current='';socket.current?.close();};
+  const onDisconnected=()=>{observer?.postMessage(null);liveRef.current=null;setLive(null);setPoints([]);trendKey.current='';socket.current?.close();};
   const onTelemetry=(e:Event)=>{
    const data=(e as CustomEvent<{packet:Packet;transport:'usb'|'wifi'}>).detail;
    if(!data||!['usb','wifi'].includes(data.transport)||data.packet?.v!==10||data.packet?.type!=='telemetry')return;
    const current={packet:data.packet,transport:data.transport,received:performance.now()};liveRef.current=current;setLive(current);
+   const sample=reading(current.packet);
+   if(sample)observer?.postMessage(sample);
    const p=current.packet,values=p.control?.error_deg;
    if(p.control?.tilt_valid&&Array.isArray(values)&&values.length>=2&&values.slice(0,2).every(Number.isFinite)){
     const key=p.boot+':'+String(p.world?.reference_id??'');const changed=key!==trendKey.current;trendKey.current=key;
@@ -82,7 +92,7 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
   window.addEventListener('tvc-native-state',onState);window.addEventListener('tvc-native-notice',onNotice);
   window.addEventListener('tvc-native-disconnected',onDisconnected);window.addEventListener('tvc-native-telemetry',onTelemetry);
   const controlUrl='/device-console/native-control.mjs';import(/* @vite-ignore */ controlUrl).then(m=>{if(!disposed){engine.current=m as Engine;m.activate();}}).catch(e=>setError(`加载原飞控控制代码失败：${e.message}`));
-  return()=>{disposed=true;clearInterval(timer);window.removeEventListener('tvc-native-state',onState);window.removeEventListener('tvc-native-notice',onNotice);window.removeEventListener('tvc-native-disconnected',onDisconnected);window.removeEventListener('tvc-native-telemetry',onTelemetry);socket.current?.close();socket.current=null;const stopping=engine.current?.deactivate();engine.current=null;void Promise.resolve(stopping).finally(()=>onActivityChange(false));};
+  return()=>{observer?.postMessage(null);observer?.close();disposed=true;clearInterval(timer);window.removeEventListener('tvc-native-state',onState);window.removeEventListener('tvc-native-notice',onNotice);window.removeEventListener('tvc-native-disconnected',onDisconnected);window.removeEventListener('tvc-native-telemetry',onTelemetry);socket.current?.close();socket.current=null;const stopping=engine.current?.deactivate();engine.current=null;void Promise.resolve(stopping).finally(()=>onActivityChange(false));};
  },[]);
  const connected=!!snap?.mode,fresh=connected&&!!live&&now-live.received<2500,tele=fresh?live.packet:null,opBusy=!!snap?.operation||!!snap?.stopping;
  useEffect(()=>{onActivityChange(connected||recording||!!snap?.connecting);},[connected,recording,snap?.connecting,onActivityChange]);
@@ -140,8 +150,9 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
  const cgHold=()=>{if(!cgPressed.current)return;cgPressed.current=false;invoke('','holdCgServo');};
  useEffect(()=>{const lead=tele?.control?.phase_lead;if(!fresh||leadDirty||!lead)return;setLeadEnabled(lead.enabled===true);setLeadZero(lead.zero_ms);setLeadPole(lead.pole_ms);},[tele?.control?.phase_lead?.enabled,tele?.control?.phase_lead?.zero_ms,tele?.control?.phase_lead?.pole_ms,fresh,leadDirty]);
  const applyPhaseLead=async()=>{setError('');setNotice('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.configurePhaseLead(leadEnabled,leadZero,leadPole);setLeadDirty(false);setNotice('超前反馈已由设备回传确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
- useEffect(()=>{if(!fresh||cascadeDirty||!cascade)return;setCascadeEnabled(cascade.enabled===true);setCascadeValues(Object.fromEntries(Object.keys(cascadeDefaults).map(key=>[key,cascade[key]])));},[fresh,cascadeDirty,cascade]);
- const applyCascade=async()=>{setError('');setNotice('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.configureCascade({enabled:cascadeEnabled,...cascadeValues});setCascadeDirty(false);setNotice('双环 PID 已由设备回传确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
+ // 遥测 effect 可能在用户输入后才执行；同步草稿标记防止旧回读覆盖刚勾选的状态。
+ useEffect(()=>{if(!fresh||cascadeDirtyRef.current||!cascade)return;setCascadeEnabled(cascade.enabled===true);setCascadeValues(Object.fromEntries(Object.keys(cascadeDefaults).map(key=>[key,cascade[key]])));},[fresh,cascadeDirty,cascade]);
+ const applyCascade=async()=>{setError('');setNotice('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.configureCascade({enabled:cascadeEnabled,...cascadeValues});cascadeDirtyRef.current=false;setCascadeDirty(false);setNotice('双环 PID 已由设备回传确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
  const applyPid=async()=>{setError('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.applyPid();setPidDirty(false);setNotice('PID 已由设备回传确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
  const sendTarget=async(x=targetX,y=targetY)=>{setError('');setNotice('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.setAttitudeTarget(x,y);setTargetX(x);setTargetY(y);setTargetDirty(false);setNotice('目标倾角已由飞控确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
  const sendThrustDirection=async()=>{setError('');setNotice('');try{if(!engine.current)throw new Error('控制代码尚未加载。');await engine.current.setThrustDirection(thrustModeWanted);setThrustDirty(false);setNotice('推力方向已由飞控确认。');}catch(e){setError(e instanceof Error?e.message:String(e));}};
@@ -156,9 +167,15 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
   }catch(e){socket.current?.close();socket.current=null;if(started)await request('/record/stop',{}).catch(()=>{});setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
  };
  const stop=()=>{const ws=socket.current;setBusy(true);if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'stop'}));else{ws?.close();void request('/record/stop',{}).then(refresh).catch(e=>setError(e.message)).finally(()=>setBusy(false));}setRecording(false);};
+ const [showReplay,setShowReplay]=useState(false);
  const sensor=(s:any)=>s?`${s.status??'—'} · ${format(s.sample_hz,1)} Hz · ${format(s.temperature??s.temp_c,1)} ℃`:'等待数据';
  return <div className="real-page">
-  <div className="page-heading"><div><h1>真实飞控与数据采集</h1></div></div>
+  <div className="page-heading"><div><h1>真实飞控与数据采集</h1></div>
+   <button className="button secondary" aria-expanded={showReplay} onClick={()=>setShowReplay(!showReplay)}>{showReplay?'收起回放':'实时回放'}</button>
+  </div>
+  {showReplay&&<section className="panel flight-ide device-replay">
+   <IdeReplay runs={runs} api={api} visible initial={liveReplay}/>
+  </section>}
   {error&&<p className="tuning-inline-error" role="alert">{error}</p>}{notice&&<p className="field-note" role="status">{notice}</p>}
   <div className="real-workbench">
    <figure className="panel real-scene" aria-label="真实飞控台架模型">
@@ -182,7 +199,7 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
    <div className="real-metrics"><div><span>姿态估计 Roll / Pitch / Yaw</span><b>{fresh&&world?(tele?.world?.euler_deg||[]).map((n:number)=>format(n,1)+'°').join(' / '):'—'}</b></div><div><span>控制源加速度 · g</span><b>{fresh&&tele?.control_imu?.valid?(tele.control_imu.a||[]).map((n:number)=>format(n,2)).join(' / '):'—'}</b></div><div><span>控制源角速度 · °/s</span><b>{fresh&&tele?.control_imu?.valid?(tele.control_imu.g||[]).map((n:number)=>format(n,1)).join(' / '):'—'}</b></div><div><span>PID 输出受限</span><b>{fresh&&tele?.control?.pid?(tele.control.pid.limited?'是':'否'):'—'}</b></div></div>
    <div className="real-chart">{points.length?<ResponsiveContainer width="100%" height="100%"><LineChart data={points}><CartesianGrid stroke="#34434d" strokeDasharray="3 6"/><XAxis dataKey="time" type="number" domain={['dataMin','dataMax']} tickFormatter={v=>format(v,1)+'s'} tick={{fill:'#8396a4',fontSize:10}}/><YAxis tick={{fill:'#8396a4',fontSize:10}} unit="°"/><Tooltip contentStyle={{background:'#222b33',border:'1px solid #3c4853',borderRadius:8}}/><ReferenceLine y={chartTargetX} name="X 目标" stroke="var(--accent)" strokeDasharray="6 4" ifOverflow="extendDomain" label={{value:'X 目标',fill:'var(--accent)',fontSize:10,position:'insideTopLeft'}}/><ReferenceLine y={chartTargetY} name="Y 目标" stroke="var(--teal)" strokeDasharray="6 4" ifOverflow="extendDomain" label={{value:'Y 目标',fill:'var(--teal)',fontSize:10,position:'insideBottomLeft'}}/><Line name="X 实际倾角" dataKey="x" stroke="var(--accent)" dot={false} isAnimationActive={false}/><Line name="Y 实际倾角" dataKey="y" stroke="var(--teal)" dot={false} isAnimationActive={false}/></LineChart></ResponsiveContainer>:<div className="tuning-empty">等待飞控回传姿态倾角。</div>}</div>
   </section>
-  <section className="panel real-source"><div className="real-heading"><div><h2>飞控源码</h2><p>{projectPath||'请在飞控工程页选择工程目录'}</p></div><button className="button secondary compact" disabled={!projectPath||refreshing} onClick={onRefreshSource}>{refreshing?'正在刷新…':'刷新飞控源码'}</button></div><p className="field-note">源码版本 · {projectFirmware||'未识别'}</p></section>
+  <section className="panel real-source"><div className="real-heading"><div><h2>飞控源码</h2><p>{projectPath||'请在飞控 IDE 中选择工程目录'}</p></div><button className="button secondary compact" disabled={!projectPath||refreshing} onClick={onRefreshSource}>{refreshing?'正在刷新…':'刷新飞控源码'}</button></div><p className="field-note">源码版本 · {projectFirmware||'未识别'}</p></section>
   <FirmwareBuild projectPath={projectPath} revision={sourceRevision}/>
   {legacyMountSupported?<section className="panel real-mount"><div className="real-heading"><div><h2>安装方向标定</h2><p>选择水平安装的主 IMU，以 Type-C／轴承侧为机体 +X，箭头方向为 +Z。</p></div><span className="status-pill">{!fresh?'等待连接':!legacyMountSupported?'固件不支持':tele?.control?.mount_reference_ready?'方向已保存':'待标定'}</span></div>
    <label className="real-mount-source">主 IMU<select aria-label="安装方向标定的 IMU" value={tele?.control?.source_id??2} disabled={!fresh||opBusy||outputActive||!!tele?.calibrating} onChange={e=>invoke('已切换 IMU，请重新采集竖直姿态。','switchImuSource',Number(e.target.value))}><option value={1}>IMU1 · 0x68 · INT GPIO8</option><option value={2}>IMU2 · 0x69 · INT GPIO2</option></select></label>
@@ -261,14 +278,15 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
    <details><summary>PID 与云台映射</summary><p className="field-note">当前控制律：{!fresh?'等待遥测':cascade?.enabled?'双环角速度 PID（PID 项单位 °）':tele?.control?.model_enabled===true?'模型换算（PID 项单位 °/s²）':tele?.control?.model_enabled===false?'角度 PID（PID 项单位 °）':'旧固件未报告'}。模型矩阵由固件配置，实物启用需要实测标定；模型模式的方向由矩阵决定。</p><table className="real-pid"><thead><tr><th>轴</th>{['P','I','D','输出'].map(label=><th key={label}>{label} / {fresh&&tele?.control?.model_enabled===true?'°/s²':'°'}</th>)}</tr></thead><tbody>{(['x','y'] as const).map(axis=><tr key={axis}><td>{axis.toUpperCase()}</td>{(['p_deg','i_deg','d_deg','output_deg'] as const).map(term=><td key={term}>{fresh?format((cascade?.enabled?cascade:tele?.control?.pid)?.[axis]?.[term]):'—'}</td>)}</tr>)}</tbody></table><form id="pid-form" onSubmit={e=>{e.preventDefault();void applyPid();}}><div className="real-input-grid">{pidFields.filter(([id])=>(!id.startsWith('trim-')||(tele?.control?.model_enabled===false&&Number.isFinite(tele.control?.pid?.trim_x_deg)))).map(([id,label])=><label key={id}>{label}<input id={id} type="number" step="0.01" value={pidValues[id]??0} onChange={e=>{setPidDirty(true);setPidValues(v=>({...v,[id]:Number(e.target.value)}));}}/></label>)}{(['x','y'] as const).map(axis=><label key={axis}>{axis.toUpperCase()} 修正方向<select id={'sign-'+axis} disabled={fresh&&tele?.control?.model_enabled===true} value={pidValues['sign-'+axis]??1} onChange={e=>{setPidDirty(true);setPidValues(v=>({...v,['sign-'+axis]:Number(e.target.value)}));}}><option value={1}>+1</option><option value={-1}>−1</option></select></label>)}</div><button className="button secondary compact" type="submit" disabled={!(fresh&&!outputActive&&!tele?.calibrating&&!opBusy&&tele?.control?.pid)}>应用 PID 与映射</button><p className="field-note">设备输出停止后应用；以设备回传确认结果，重启后恢复固件默认。</p></form></details>
   </section>
   <section id="cascade-panel" className="panel phase-lead-controls"><h2>双环 PID</h2>
-   <p className="field-note">目标倾角 → 角度外环 P → 目标倾角速度 → 陀螺角速度内环 PID → 云台。沿用目标虚线、喷气/吸气、配平、行程与输出限速。</p>
-   <label className="check-field"><input id="cascade-enabled" type="checkbox" checked={cascadeEnabled} disabled={!canConfigureCascade} onChange={e=>{setCascadeEnabled(e.target.checked);setCascadeDirty(true);}}/> 启用角度＋角速度双环（关闭后使用原单环）</label>
-   <div className="real-input-grid">{cascadeFields.map(([key,label,min,max])=><label key={key}>{label}<input id={'cascade-'+key} type="number" step="0.001" min={min} max={max} value={cascadeValues[key]??0} disabled={!canConfigureCascade} onChange={e=>{setCascadeValues(v=>({...v,[key]:Number(e.target.value)}));setCascadeDirty(true);}}/></label>)}</div>
+
+   <label className="check-field"><input id="cascade-enabled" type="checkbox" checked={cascadeEnabled} disabled={!canConfigureCascade} onChange={e=>{cascadeDirtyRef.current=true;setCascadeEnabled(e.target.checked);setCascadeDirty(true);}}/> 启用角度＋角速度双环（关闭后使用原单环）</label>
+   <div className="real-input-grid">{cascadeFields.map(([key,label,min,max])=><label key={key}>{label}<input id={'cascade-'+key} type="number" step="0.001" min={min} max={max} value={cascadeValues[key]??0} disabled={!canConfigureCascade} onChange={e=>{cascadeDirtyRef.current=true;setCascadeValues(v=>({...v,[key]:Number(e.target.value)}));setCascadeDirty(true);}}/></label>)}</div>
    <button className="button secondary compact" disabled={!canConfigureCascade} onClick={()=>void applyCascade()}>应用双环 PID</button>
    <p id="cascade-readback" className="field-note">设备回读：{!fresh?'等待连接':!cascade?'当前固件未提供，请更新到 2.5.24':`${cascade.enabled?'双环已启用':'原单环'} · ${cascade.active?'运行中':'未运行'} · 外环 X/Y ${format(cascade.angle_kp_x)}/${format(cascade.angle_kp_y)} s⁻¹ · 速度上限 ${format(cascade.max_rate_dps)}°/s`}{cascadeDirty?' · 有待应用的修改':''}</p>
    <table className="real-pid"><thead><tr><th>轴</th><th>目标 °/s</th><th>测量 °/s</th><th>P / °</th><th>I / °</th><th>D / °</th><th>输出 / °</th></tr></thead><tbody>{(['x','y'] as const).map((axis,k)=><tr key={axis}><td>{axis.toUpperCase()}</td><td>{fresh?format(cascade?.target_rate_dps?.[k]):'—'}</td><td>{fresh?format(cascade?.measured_rate_dps?.[k]):'—'}</td>{(['p_deg','i_deg','d_deg','output_deg'] as const).map(term=><td key={term}>{fresh?format(cascade?.[axis]?.[term]):'—'}</td>)}</tr>)}</tbody></table>
    <details className="context-help"><summary>双环参数与适用范围</summary><p className="field-note">默认关闭；外环 P=2，内环 P=0.3、I=D=0，速度上限 20°/s。参数仅本次运行有效，重启恢复默认。双环使用约 100 Hz 控制周期，IMU 超过 50 ms 无新数据会停止输出。双环与模型换算、推力力矩模式互斥；“PID 与云台映射”中的六项单环增益在双环期间不参与计算，映射与限幅仍生效。超前反馈如启用则作用于外环 P。IMU 偏移仍会影响控制，初始参数尚未实物整定。</p></details>
   </section>
+  <ReachableTorquePanel packet={tele} fresh={fresh} locked={outputActive||opBusy} ready={ready&&world} apply={async(method,settings)=>{if(!engine.current)throw new Error('控制代码尚未加载。');return engine.current[method](...(settings===undefined?[]:[settings]));}}/>
   <section id="phase-lead-panel" className="panel phase-lead-controls"><h2>超前相位反馈</h2>
    <label className="check-field"><input id="phase-lead-enabled" type="checkbox" checked={leadEnabled} disabled={!(fresh&&attitude&&tele?.control?.phase_lead&&!outputActive&&!opBusy&&!tele?.calibrating)} onChange={e=>{setLeadEnabled(e.target.checked);setLeadDirty(true);}}/> 启用两轴角度比例反馈超前</label>
    <div className="real-input-grid"><label>零点时间 Tz / ms<input id="phase-lead-zero" type="number" min="5" max="500" step="1" value={leadZero} disabled={outputActive||opBusy} onChange={e=>{setLeadZero(Number(e.target.value));setLeadDirty(true);}}/></label><label>极点时间 Tp / ms<input id="phase-lead-pole" type="number" min="5" max="500" step="1" value={leadPole} disabled={outputActive||opBusy} onChange={e=>{setLeadPole(Number(e.target.value));setLeadDirty(true);}}/></label></div>
@@ -276,6 +294,6 @@ export default function RealDevice({backendConnected,onActivityChange,projectPat
    <details className="context-help"><summary>滤波公式与参数范围</summary><p className="field-note">H(s)=(1+Tz·s)/(1+Tp·s)，5 ≤ Tp ≤ Tz ≤ 500 ms，Tz/Tp ≤ 4。只作用于 P 支路，I 和 D 保持原输入。实际姿态与目标曲线保持原含义。初始 80/40 ms，重启默认关闭，参数仅本次会话有效。</p></details>
    <p id="phase-lead-readback" className="field-note">设备回读：{!fresh?'等待连接':!tele?.control?.phase_lead?'当前固件未提供，请更新到 2.5.23':`${tele.control.phase_lead.enabled?'已启用':'已关闭'} · ${format(tele.control.phase_lead.zero_ms,0)}/${format(tele.control.phase_lead.pole_ms,0)} ms · X/Y 超前量 ${format(tele.control.phase_lead.offset_deg?.[0])}° / ${format(tele.control.phase_lead.offset_deg?.[1])}°`}{leadDirty?' · 有待应用的修改':''}</p>
   </section>
-  <section className="panel real-records"><div className="real-heading"><div><h2>真实数据记录</h2><p>JSONL · 完整遥测　CSV · 常用字段</p></div></div>{records.length?<div className="real-record-list">{records.map(r=><div key={r.id}><span><b>{r.id}</b><small>{r.transport.toUpperCase()} · {r.count} 帧 · {r.status==='recording'?'采集中':r.status==='stopped'?'已结束':r.status==='disconnected'?'连接中断':r.status}</small></span><div><a href={`/api/real/records/${encodeURIComponent(r.id)}/jsonl`}><Download size={13}/> JSONL</a><a href={`/api/real/records/${encodeURIComponent(r.id)}/csv`}><Download size={13}/> CSV</a></div></div>)}</div>:<p className="field-note">尚无真实采集记录。</p>}</section>
+  <section className="panel real-records"><div className="real-heading"><div><h2>真实数据记录</h2><p>JSONL · 完整遥测　CSV · 常用字段</p></div></div>{records.length?<div className="real-record-list">{records.map(r=><div key={r.id}><span><b>{r.id}</b><small>{r.transport.toUpperCase()} · {r.count} 帧 · {r.status==='recording'?'采集中':r.status==='stopped'?'已结束':r.status==='disconnected'?'连接中断':r.status}</small></span><div><button className="text-button" disabled={connected||recording||snap?.connecting||busy||!r.count||r.status==='recording'} title={connected?'断开连接后在 IDE 打开记录':'在 IDE 回放'} onClick={()=>replay(r.id)}>IDE 回放</button><a href={`/api/real/records/${encodeURIComponent(r.id)}/jsonl`}><Download size={13}/> JSONL</a><a href={`/api/real/records/${encodeURIComponent(r.id)}/csv`}><Download size={13}/> CSV</a></div></div>)}</div>:<p className="field-note">尚无真实采集记录。</p>}</section>
  </div>;
 }

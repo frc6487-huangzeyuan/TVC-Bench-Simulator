@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
+import {modelDrag} from './modelDrag';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {STLLoader} from 'three/addons/loaders/STLLoader.js';
@@ -8,7 +9,7 @@ import type {Frame,Pose,BodyPreview,Triple} from './types';
 const colors:Record<string,number>={base:0x9cabb8,outer_frame:0x788999,rocket_body:0x249eaa,azimuth_stage:0x29323c,thrust_unit:0xc27d50};
 type Overlay={body:BodyPreview;totalCom:Triple;showInertia:boolean};
 type DeviceStatus={text:string;live:boolean};
-export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'pose'|'thrust'>&Partial<Frame>)|null;overlay?:Overlay;deviceStatus?:DeviceStatus}){
+export default function Scene({frame,overlay,deviceStatus,interactive}:{interactive?:boolean;frame:(Pick<Frame,'pose'|'thrust'>&Partial<Frame>)|null;overlay?:Overlay;deviceStatus?:DeviceStatus}){
   const host=useRef<HTMLDivElement>(null),latest=useRef(frame),reset=useRef(()=>{}),gridToggle=useRef(()=>{}),wireToggle=useRef(()=>{});
   const [loading,setLoading]=useState(true),[error,setError]=useState(''),[grid,setGrid]=useState(true),[wire,setWire]=useState(false);
   const container=useRef<HTMLDivElement>(null);
@@ -30,6 +31,10 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
       setViewError('当前窗口无法切换全屏');
     }
   }
+  const [dragText,setDragText]=useState('');
+  const run=interactive&&frame?.status&&['running','paused'].includes(frame.status)?frame.run_id:undefined;
+  const activeRun=useRef(run);
+  activeRun.current=run;
   latest.current=frame;
   const overlayRef=useRef(overlay);overlayRef.current=overlay;
   useEffect(()=>{
@@ -83,6 +88,7 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
       camera.updateProjectionMatrix();
     });
     resize.observe(el);
+    const drag=interactive===undefined?null:modelDrag(renderer.domElement,camera,controls,scene,meshes,()=>activeRun.current,setDragText);
     const draw=()=>{
       if(disposed)return;
       const f=latest.current;
@@ -100,12 +106,14 @@ export default function Scene({frame,overlay,deviceStatus}:{frame:(Pick<Frame,'p
         const moments=o.body.inertia_kg_m2,scale=moments.map((v,i)=>Math.sqrt(Math.max(1e-8,2.5*(moments[(i+1)%3]+moments[(i+2)%3]-v)/o.body.mass_kg)));
         ellipsoid.scale.fromArray(scale);
       }
-      controls.update();renderer.render(scene,camera);animation=requestAnimationFrame(draw);
+      drag?.update();
+      if(controls.enabled)controls.update();
+      renderer.render(scene,camera);animation=requestAnimationFrame(draw);
     };draw();
-    return()=>{disposed=true;cancelAnimationFrame(animation);resize.disconnect();controls.dispose();scene.traverse(o=>{if(o instanceof THREE.Mesh){o.geometry.dispose();(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.dispose());}});renderer.dispose();renderer.domElement.remove();};
+    return()=>{disposed=true;cancelAnimationFrame(animation);resize.disconnect();drag?.dispose();controls.dispose();scene.traverse(o=>{if(o instanceof THREE.Mesh){o.geometry.dispose();(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.dispose());}});renderer.dispose();renderer.domElement.remove();};
   },[]);
   return <div ref={container} className="scene-wrap"><div className="scene-canvas" aria-label="三维视图，拖动旋转，滚轮缩放" ref={host}/>
-    <div className="scene-label"><span className={deviceStatus&&!deviceStatus.live?'offline-dot':'live-dot'}/>{deviceStatus?deviceStatus.text:overlay?'质量分布':'双轴台架'}</div>
+    <div className="scene-label"><span className={deviceStatus&&!deviceStatus.live?'offline-dot':'live-dot'}/>{deviceStatus?deviceStatus.text:overlay?'质量分布':run?(dragText||'拖动箭体施力 · 拖动空白旋转'):'双轴台架'}</div>
     <div className="scene-tools">
       <button title="正视图" onClick={()=>changeView.current('front')}>正</button>
       <button title="侧视图" onClick={()=>changeView.current('side')}>侧</button>
